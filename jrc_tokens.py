@@ -37,6 +37,11 @@ PROJELER = HOME / "Desktop" / "jev" / "projeler"
 CSV_DEFTER = Path(os.environ.get("JRC_MALIYET_CSV") or PROJELER / "odoo" / "claude_maliyet_defteri.csv")
 AGY_QUOTA_CACHE = CACHE_DIR / "agy_quota_cache.json"
 CLAUDE_QUOTA_CACHE = CACHE_DIR / "claude_quota_cache.json"
+WEB_JOBS_DIR = CACHE_DIR / "web_jobs"
+LOGS_DIR = Path(__file__).resolve().parent / "logs"
+AGY_QUOTA_RE = re.compile(r"RESOURCE_EXHAUSTED|Individual quota reached")
+AGY_ERR_LINE_RE = re.compile(r"^\s*(?:error:|AGY_ERROR:).*(?:RESOURCE_EXHAUSTED|Individual quota reached)")
+_LOG_TS_RE = re.compile(r"\[(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2})")
 # Claude /usage alanları → panel etiketi (null gelenler atlanır)
 CLAUDE_QUOTA_KEYS = [
     ("five_hour", "5 saatlik"),
@@ -370,6 +375,193 @@ def _window(con: sqlite3.Connection, since: float) -> dict[str, Any]:
     return {"toplam": total, "motor": engines, "model": models, "kaynak": sources[:25]}
 
 
+def _agy_5s_pencere(con: sqlite3.Connection, claude_raw: dict[str, Any] | None) -> dict[str, Any] | None:
+    resp = (claude_raw or {}).get("response") if isinstance(claude_raw, dict) else None
+    fh = resp.get("five_hour") if isinstance(resp, dict) else None
+    resets_at = fh.get("resets_at") if isinstance(fh, dict) else None
+    if not resets_at or not isinstance(resets_at, str):
+        return None
+    try:
+        end_dt = datetime.fromisoformat(resets_at.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    end_ts = end_dt.timestamp()
+    start_ts = end_ts - 5 * 3600
+    cur = _pack(con.execute(
+        f"SELECT {SUMS} FROM msg WHERE engine = 'agy' AND ts >= ? AND ts < ?",
+        (start_ts, end_ts),
+    ).fetchone())
+    past_totals = []
+    for row in con.execute(
+        f"SELECT CAST((? - ts) / 18000 AS INTEGER) AS dilim, {SUMS} "
+        "FROM msg WHERE engine = 'agy' AND ts < ? GROUP BY dilim",
+        (start_ts, start_ts),
+    ):
+        p = _pack(row[1:])
+        if p["toplam"] > 0:
+            past_totals.append(p["toplam"])
+    dilim_sayisi = len(past_totals)
+    ort_toplam = round(sum(past_totals) / dilim_sayisi) if dilim_sayisi else 0
+    maks_toplam = max(past_totals) if dilim_sayisi else 0
+    yaklasik_yuzde = round(cur["toplam"] / maks_toplam * 100, 1) if maks_toplam > 0 else None
+    ort_oran_yuzde = round(cur["toplam"] / ort_toplam * 100, 1) if ort_toplam > 0 else None
+    return {
+        "basla": start_ts,
+        "bitis": end_ts,
+        "bitis_iso": resets_at,
+        "toplam": cur["toplam"],
+        "cikti": cur["cikti"],
+        "cagri": cur["cagri"],
+        "gecmis_dilim": dilim_sayisi,
+        "gecmis_ort": ort_toplam,
+        "gecmis_maks": maks_toplam,
+        "yaklasik_yuzde": yaklasik_yuzde,
+        "ort_oran_yuzde": ort_oran_yuzde,
+    }
+
+
+def _agy_dolus_anlari() -> list[tuple[float, str]]:
+    """logs/ ve emir loglarında (web_jobs) agy kota doluş zamanlarını toplar."""
+    hits: list[tuple[float, str]] = []
+    if WEB_JOBS_DIR.is_dir():
+        for jp in sorted(WEB_JOBS_DIR.glob("*.json")):
+            try:
+                meta = json.loads(jp.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if meta.get("status") != "error":
+                continue
+            lp = jp.with_suffix(".log")
+            if not lp.is_file():
+                continue
+            try:
+                raw = lp.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            if not AGY_QUOTA_RE.search(raw):
+                continue
+            if not any(
+                AGY_ERR_LINE_RE.search(ln) and "görev yönetimsiz çalıştırılıyor" not in ln
+                for ln in raw.splitlines()
+            ):
+                continue
+            ts_raw = meta.get("finished_at") or meta.get("started_at") or meta.get("created_at")
+            ts: float | None = None
+            if isinstance(ts_raw, (int, float)):
+                ts = float(ts_raw)
+            elif isinstance(ts_raw, str):
+                try:
+                    ts = datetime.strptime(ts_raw[:19], "%Y-%m-%d %H:%M:%S").timestamp()
+                except ValueError:
+                    ts = None
+            if ts is None:
+                try:
+                    ts = lp.stat().st_mtime
+                except OSError:
+                    continue
+            emir_no = meta.get("no")
+            src = f"web_jobs/{lp.name}" + (f" (emir{emir_no})" if emir_no else "")
+            hits.append((ts, src))
+    if LOGS_DIR.is_dir():
+        for lp in sorted(LOGS_DIR.glob("*.log")):
+            try:
+                raw = lp.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            if not AGY_QUOTA_RE.search(raw):
+                continue
+            for ln in raw.splitlines():
+                if (
+                    AGY_QUOTA_RE.search(ln)
+                    and "görev yönetimsiz çalıştırılıyor" not in ln
+                    and "HTTP 402" not in ln
+                ):
+                    m = _LOG_TS_RE.search(ln)
+                    ts = None
+                    if m:
+                        try:
+                            ts = datetime.strptime(m.group(1).replace("T", " "), "%Y-%m-%d %H:%M:%S").timestamp()
+                        except ValueError:
+                            ts = None
+                    if ts is None:
+                        try:
+                            ts = lp.stat().st_mtime
+                        except OSError:
+                            continue
+                    hits.append((ts, f"logs/{lp.name}"))
+    hits.sort(key=lambda x: x[0])
+    return hits
+
+
+def _agy_hafta_pencere(con: sqlite3.Connection, claude_raw: dict[str, Any] | None) -> dict[str, Any] | None:
+    resp = (claude_raw or {}).get("response") if isinstance(claude_raw, dict) else None
+    sd = resp.get("seven_day") if isinstance(resp, dict) else None
+    resets_at = sd.get("resets_at") if isinstance(sd, dict) else None
+    if not resets_at or not isinstance(resets_at, str):
+        return None
+    try:
+        end_dt = datetime.fromisoformat(resets_at.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    week_s = 7 * 86400
+    end_ts = end_dt.timestamp()
+    start_ts = end_ts - week_s
+
+    # Her 7 günlük Claude penceresi için ilk agy doluş anını al
+    per_window: dict[int, tuple[float, str]] = {}
+    for ev_ts, src in _agy_dolus_anlari():
+        if ev_ts >= end_ts:
+            continue
+        k = int((end_ts - ev_ts) // week_s)
+        if k not in per_window or ev_ts < per_window[k][0]:
+            per_window[k] = (ev_ts, src)
+
+    doluslar: list[dict[str, Any]] = []
+    for k in sorted(per_window.keys(), reverse=True):
+        ev_ts, src = per_window[k]
+        w_end = end_ts - k * week_s
+        w_start = w_end - week_s
+        p = _pack(con.execute(
+            f"SELECT {SUMS} FROM msg WHERE engine = 'agy' AND ts >= ? AND ts < ?",
+            (w_start, ev_ts),
+        ).fetchone())
+        if p["toplam"] > 0:
+            doluslar.append({
+                "dolus_ts": ev_ts,
+                "dolus": datetime.fromtimestamp(ev_ts).strftime("%Y-%m-%d %H:%M:%S"),
+                "kaynak": src,
+                "pencere_basla": w_start,
+                "pencere_bitis": w_end,
+                "toplam": p["toplam"],
+                "cagri": p["cagri"],
+            })
+
+    if not doluslar:
+        return None
+
+    limit = round(sum(d["toplam"] for d in doluslar) / len(doluslar))
+    if limit <= 0:
+        return None
+
+    cur = _pack(con.execute(
+        f"SELECT {SUMS} FROM msg WHERE engine = 'agy' AND ts >= ? AND ts < ?",
+        (start_ts, end_ts),
+    ).fetchone())
+    kalan = max(0.0, min(1.0, 1.0 - cur["toplam"] / limit))
+    return {
+        "basla": start_ts,
+        "bitis": end_ts,
+        "bitis_iso": resets_at,
+        "toplam": cur["toplam"],
+        "cikti": cur["cikti"],
+        "cagri": cur["cagri"],
+        "tahmini_limit": limit,
+        "kalan": round(kalan, 6),
+        "dolus_sayisi": len(doluslar),
+        "doluslar": doluslar,
+    }
+
+
 def summarize() -> dict[str, Any]:
     con = _db()
     try:
@@ -416,6 +608,7 @@ def summarize() -> dict[str, Any]:
         except Exception:
             pass
         claude_quota = None
+        cq = None
         try:
             cq = json.loads(CLAUDE_QUOTA_CACHE.read_text(encoding="utf-8"))
             resp = cq.get("response") or {}
@@ -430,6 +623,23 @@ def summarize() -> dict[str, Any]:
                 claude_quota = {"zaman": cq.get("fetched_at"), "plan": cq.get("plan"), "kovalar": kovalar}
         except Exception:
             pass
+        agy_5s = _agy_5s_pencere(con, cq)
+        agy_hafta = _agy_hafta_pencere(con, cq)
+        if agy_hafta:
+            tahmini_kova = {
+                "ad": "Haftalık (tahmini)",
+                "kalan": agy_hafta["kalan"],
+                "sifirlanma": agy_hafta["bitis_iso"],
+                "tahmini": True,
+            }
+            if quota is None:
+                quota = {"zaman": now, "gruplar": [{"ad": "Gemini Models", "kovalar": [tahmini_kova]}]}
+            else:
+                gruplar = quota.setdefault("gruplar", [])
+                if gruplar and isinstance(gruplar[0], dict) and isinstance(gruplar[0].get("kovalar"), list):
+                    gruplar[0]["kovalar"].insert(0, tahmini_kova)
+                else:
+                    gruplar.insert(0, {"ad": "Gemini Models", "kovalar": [tahmini_kova]})
         return {
             "zaman": now,
             "ilk_kayit": datetime.fromtimestamp(first).strftime("%d.%m.%Y") if first else None,
@@ -437,6 +647,8 @@ def summarize() -> dict[str, Any]:
             "gunluk": [{"gun": d, "modeller": m} for d, m in daily.items()],
             "oturumlar": sessions,
             "agy_kota": quota,
+            "agy_5s_pencere": agy_5s,
+            "agy_hafta_pencere": agy_hafta,
             "claude_kota": claude_quota,
             "fiyatlar": {p: list(v) for p, v in PRICES},
         }

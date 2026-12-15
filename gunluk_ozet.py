@@ -96,9 +96,9 @@ PROJECT_GROUPS: list[tuple[str, str, tuple[tuple[str, int], ...]]] = [
     ),
     (
         "hermes",
-        "Hermes, Sosyal Medya Otomasyonu ve Peribot (OpenClaw)",
+        "Hermes, Sosyal Medya Otomasyonu ve Peribot",
         (
-            ("hermes", 5), ("sosyalmedya", 5), ("openclaw", 5), ("peribot", 4),
+            ("hermes", 5), ("sosyalmedya", 5), ("peribot", 4),
             ("teleperibot", 5), ("gimapp", 5), ("gunluk6", 6), ("kayseriyemek", 5),
             ("kayseritopluyemek", 6), ("yenidunyaguvenlik", 6), ("meta 190", 5),
             ("postbotu", 5), ("google flow", 5), ("peri_flow", 6), ("peri_jrc", 6),

@@ -90,7 +90,10 @@ class Daemon:
         fut = asyncio.get_running_loop().create_future()
         self.pending[mid] = fut
         await self.ws.send(json.dumps(msg))
-        r = await asyncio.wait_for(fut, timeout)
+        try:
+            r = await asyncio.wait_for(fut, timeout)
+        finally:
+            self.pending.pop(mid, None)
         if "error" in r:
             raise RuntimeError(r["error"])
         return r["result"]
@@ -99,7 +102,9 @@ class Daemon:
         async for raw in self.ws:
             m = json.loads(raw)
             if "id" in m and m["id"] in self.pending:
-                self.pending.pop(m["id"]).set_result(m)
+                fut = self.pending.pop(m["id"])
+                if not fut.done():  # zaman aşımına uğramış/iptal edilmiş istek: yanıtı yut, servisi düşürme
+                    fut.set_result(m)
             elif m.get("method") == "Target.detachedFromTarget":
                 sid = m["params"].get("sessionId")
                 self.sessions = {k: v for k, v in self.sessions.items() if v != sid}

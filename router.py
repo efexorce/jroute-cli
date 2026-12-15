@@ -22,8 +22,11 @@ from pathlib import Path
 from typing import Any
 
 import jrc_context
-from jrc_profiles import ROUTE_PROFILES, agy_model_for
-from typesafe_sdk import Choice, Noul, Score, TypeSafeClient
+from jrc_profiles import ROUTE_PROFILES, agy_model_for, agy_supports_effort
+try:
+    from typesafe_sdk import Choice, Noul, Score, TypeSafeClient
+except ImportError:  # typesafe_sdk / Ollaya devre dışı
+    Choice = Noul = Score = TypeSafeClient = None  # type: ignore[assignment,misc]
 
 # Claude'a emrin JEV router'dan geldiğini bildiren bağlam (ayrıntı: ~/.claude/CLAUDE.md "JEV" bölümü).
 JEV_SYSTEM_PROMPT = (
@@ -47,34 +50,8 @@ DEFAULT_DECISION_MODEL = os.environ.get("TYPESAFE_DEFAULT_MODEL", "largha")
 
 
 def ensure_ollaya_running(base_url: str) -> None:
-    """Yerel Ollaya sunucusunun ayakta olduğundan emin olur."""
-    if not ("127.0.0.1" in base_url or "localhost" in base_url):
-        return
-    import urllib.request
-
-    try:
-        with urllib.request.urlopen(f"{base_url.rstrip('/')}/", timeout=1.5) as resp:
-            if resp.status == 200:
-                return
-    except Exception:
-        pass
-
-    ollaya_bin = shutil.which("ollaya") or "/home/efe/.local/bin/ollaya"
-    if os.path.exists(ollaya_bin):
-        subprocess.Popen(
-            [ollaya_bin, "serve"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-        for _ in range(15):
-            time.sleep(0.3)
-            try:
-                with urllib.request.urlopen(f"{base_url.rstrip('/')}/", timeout=1.0) as resp:
-                    if resp.status == 200:
-                        return
-            except Exception:
-                continue
+    """Yerel Ollaya devre dışı bırakıldı (no-op)."""
+    return
 
 
 def collect_workspace_context(cwd: Path) -> dict[str, Any]:
@@ -118,13 +95,14 @@ def detect_explicit_route_override(task: str) -> str | None:
     # en önce geçen açık kalıp kazanır; çıplak "fable" sözcüğü yalnızca en son denenir
     # (ör. "işi opus yapsın, fable kotası…" → opus).
     patterns: list[tuple[str, str]] = [
+        (r"\b(flash\s+(ile|yapsın|yap|kullan|çalıştır)|işi\s+flash|use\s+flash|model\s+flash)\b", "agy_flash"),
+        (r"\b(argon\s+(ile|yapsın|yap|kullan|çalıştır)|işi\s+argon|use\s+argon|model\s+argon)\b", "agy_argon"),
+        (r"\b(carbon\s+(ile|yapsın|yap|kullan|çalıştır)|işi\s+carbon|use\s+carbon|model\s+carbon)\b", "agy_carbon"),
+        (r"\b(hydrogen\s+(ile|yapsın|yap|kullan|çalıştır)|işi\s+hydrogen|use\s+hydrogen|model\s+hydrogen)\b", "agy_hydrogen"),
         (r"\b(fable\s+(ile|yapsın|yap|kullan|çalıştır)|işi\s+fable|use\s+fable|model\s+fable)\b", "claude_fable"),
         (r"\b(opus\s+(ile|yapsın)|işi\s+opus|use\s+opus)\b", "claude_opus"),
         (r"\b(sonnet\s+(ile|yapsın)|işi\s+sonnet|use\s+sonnet)\b", "claude_sonnet"),
         (r"\b(haiku\s+(ile|yapsın)|işi\s+haiku|use\s+haiku)\b", "claude_haiku"),
-        (r"\b(argon\s+(ile|yapsın)|işi\s+argon|use\s+argon)\b", "agy_argon"),
-        (r"\b(carbon\s+(ile|yapsın)|işi\s+carbon|use\s+carbon)\b", "agy_carbon"),
-        (r"\b(hydrogen\s+(ile|yapsın)|işi\s+hydrogen|use\s+hydrogen)\b", "agy_hydrogen"),
     ]
     best: tuple[int, str] | None = None
     for pat, route_key in patterns:
@@ -161,64 +139,36 @@ def analyze_task_with_jev(
     decision_model: str = DEFAULT_DECISION_MODEL,
     forced_tool: str | None = None,
 ) -> dict[str, Any]:
-    """TypeSafe Jev SDK üzerinden tek adımda görev analizi ve model seçimi yapar."""
-    # Eğer çağıran çalışma klasörü (örn. odoo / eretnabot) için jrc_policy.json'da pin tanımlıysa
-    # ve kullanıcı görev içinde açıkça başka bir model/araç istemediyse doğrudan pin rotasını döndür.
-    if forced_tool is None and detect_explicit_route_override(task) is None and detect_explicit_tool_override(task, None) is None:
+    """Yönetici kapalıyken motor fast_mode ile seçilir: Hızlı → agy_neon (gemini-4-neon-low), Yavaş → agy_orchestrator (gemini-pro-orchestrator)."""
+    # forced_tool="claude" (yönetici Opus iken web konsol): başlangıç rotası claude_sonnet;
+    # nihai alt modeli (haiku/sonnet/opus/fable) yönetici [ROTA: ...] etiketiyle seçer.
+    # forced_tool="ollama" (sabit yerel yürütücü): yönetici alınamazsa bile agy'ye düşülmez.
+    # JRC motorlar (2026-12-06): Hızlı → Gemini 4 Neon (Low), Yavaş → Orchestrator (Carbon); jrc fast on|off.
+    chosen_route_key = {"claude": "claude_sonnet", "ollama": "ollama_qwen"}.get(forced_tool or "")
+    effort = "medium"
+    if chosen_route_key is None:
         try:
             import jrc_gate
-            pol = jrc_gate.load_policy()
-            sources = pol.get("sources") or {}
-            # odoo çalışma dizininden gelen eretnabot çağrıları
-            src_cfg = sources.get("eretnabot") if "odoo" in cwd.parts or cwd.name == "odoo" else None
-            pin_key = (src_cfg or {}).get("pin")
-            if pin_key and pin_key in ROUTE_PROFILES:
-                pin_eff = (src_cfg or {}).get("effort") or ROUTE_PROFILES[pin_key]["default_effort"]
-                pin_key, sub_from = jrc_gate.substitute_route(pin_key, pol)
-                prof = ROUTE_PROFILES[pin_key]
-                f_tool = prof["tool"]
-                f_model = agy_model_for(prof["model"], pin_eff) if f_tool == "agy" else prof["model"]
-                lbl = prof["label"]
-                if sub_from:
-                    lbl += f" · {sub_from.split('_', 1)[-1]}→{pin_key.split('_', 1)[-1]} (kota ikamesi)"
-                return {
-                    "tool": f_tool,
-                    "model": f_model,
-                    "effort": pin_eff,
-                    "route_key": pin_key,
-                    "label": lbl,
-                    "substituted_from": sub_from,
-                    "latency_ms": 0.0,
-                    "decision_model": "policy_pin",
-                    "metrics": {},
-                }
+            fast = jrc_gate.fast_mode()
         except Exception:
-            pass
+            fast = True
+        chosen_route_key, effort = ("agy_neon", "low") if fast else ("agy_orchestrator", "high")
 
-    ensure_ollaya_running(base_url)
-    ws = collect_workspace_context(cwd)
-
-    route_criteria = {k: v["criteria"] for k, v in ROUTE_PROFILES.items()}
-
-    t0 = time.perf_counter()
-    # Python 3.14+ stdlib zstd içerdiğinden SDK gövdeyi varsayılan olarak sıkıştırıyor; yerel Ollaya zstd açmıyor → 400 invalid JSON.
-    with TypeSafeClient(base_url=base_url, api_key=api_key, compression=False) as client:
-        # largha'nın bağlamı çok dar: sorular + kriterler bütçenin çoğunu kullanıyor.
-        # Önce kompakt state ile dene; 422 "dropped to fit the context" gelirse daha da kısalt.
-        last_exc: Exception | None = None
-        for task_limit, with_ws in STATE_BUDGETS:
-            state = build_decision_state(task, ws, task_limit, with_ws)
-            try:
-                response = _ask_jev(client, decision_model, state, route_criteria)
-                break
-            except Exception as exc:  # TypeSafeAPIError
-                if "dropped to fit the context" not in str(exc):
-                    raise
-                last_exc = exc
-        else:
-            raise last_exc  # type: ignore[misc]
-    elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
-    return _build_decision(task, forced_tool, response, elapsed_ms)
+    prof = ROUTE_PROFILES[chosen_route_key]
+    final_model = agy_model_for(prof["model"], effort) if prof["tool"] == "agy" else prof["model"]
+    categories = jrc_context.classify_task_categories(task or "", cwd=cwd)
+    return {
+        "tool": prof["tool"],
+        "model": final_model,
+        "effort": effort,
+        "route_key": chosen_route_key,
+        "label": prof["label"],
+        "categories": categories,
+        "substituted_from": None,
+        "latency_ms": 0.0,
+        "decision_model": {"claude": "claude_sonnet", "ollama": "ollama_qwen"}.get(prof["tool"], chosen_route_key),
+        "metrics": {},
+    }
 
 
 # (görev karakter limiti, workspace özeti eklensin mi) — sırayla denenir
@@ -409,6 +359,12 @@ def build_cli_command(
     if tool == "claude":
         cmd = ["claude", "--model", model, "--effort", effort,
                "--append-system-prompt", base_sys_prompt + (f".{brief}" if brief else JEV_SELF_NOTE_PROMPT)]
+        try:
+            import jrc_gate
+            if jrc_gate.fast_mode():
+                cmd += ["--settings", '{"fastMode": true}']
+        except Exception:
+            pass
         if skip_permissions:
             cmd.append("--dangerously-skip-permissions")
         if print_mode:
@@ -417,14 +373,78 @@ def build_cli_command(
         cmd.append(jrc_context.resolve_emir_refs(task, allowed_user_id=allowed_user_id))
         return cmd
 
+    if tool == "ollama":
+        # Yerel yürütücü (jrc_ollama_agent.py): iş emri İngilizce, nihai cevap Türkçe.
+        # JEV_SYSTEM_PROMPT Türkçe ve uzun; küçük yerel model için ajan kendi kısa İngilizce istemini kullanır.
+        sys_extra = ""
+        if system_prompt is not None:
+            sys_extra = system_prompt
+        if brief:
+            sys_extra = (sys_extra + "\n" if sys_extra else "") + brief
+        else:
+            sys_extra = (sys_extra + "\n" if sys_extra else "") + (
+                "Project memory is in '.jrc_context.md' at the project root: read only its head/relevant parts "
+                "(grep), never the whole file, and do NOT write to it."
+            )
+        # Ajan yalnız standart kütüphane kullanır: sistem python3 (eretna bwrap sandbox'ında da mevcut).
+        cmd = ["/usr/bin/python3" if Path("/usr/bin/python3").exists() else sys.executable,
+               str(Path(__file__).resolve().parent / "jrc_ollama_agent.py"),
+               "--model", model, "--effort", effort, "--system", sys_extra]
+        if print_mode:
+            cmd.append("-p")
+        cmd.extend(extra)
+        cmd.extend(["--prompt", jrc_context.resolve_emir_refs(task, allowed_user_id=allowed_user_id)])
+        return cmd
+
     # tool == "agy"
-    cmd = ["agy", "--model", model, "--effort", effort]
+    cmd = ["agy", "--model", model]
+    if agy_supports_effort(model):
+        cmd.extend(["--effort", effort])
     if skip_permissions:
         cmd.append("--dangerously-skip-permissions")
-    base_task = task if ".jrc_context.md" in task else f"[Hafıza: .jrc_context.md] {task}"
-    task_payload = jrc_context.resolve_emir_refs(base_task, allowed_user_id=allowed_user_id)
     if brief:
-        task_payload += brief
+        base_task = task if ".jrc_context.md" in task else f"[Memory: .jrc_context.md] {task}"
+        task_payload = jrc_context.resolve_emir_refs(base_task, allowed_user_id=allowed_user_id) + brief
+    elif "[Kategori Hafızası:" in task:
+        task_payload = jrc_context.resolve_emir_refs(task, allowed_user_id=allowed_user_id)
+    else:
+        cats, cat_block = jrc_context.build_category_context_block(
+            task,
+            categories=decision.get("categories"),
+            limit=jrc_context.CATEGORY_LAST_N,
+        )
+        decision["categories"] = cats
+        cats_csv = ", ".join(cats)
+        cat_files_csv = ", ".join(f"{c}_context_hafiza" for c in cats)
+        all_cats_csv = ", ".join(jrc_context.CATEGORY_NAMES)
+        resolved_task = jrc_context.resolve_emir_refs(task, allowed_user_id=allowed_user_id)
+        # agy emirleri İngilizce verilir (2026-12-06); kullanıcı görevi ve hafıza verisi olduğu gibi kalır,
+        # nihai cevap (İşlem Sonucu) Türkçe istenir. [KATEGORI]/[SONUC_NOTU] etiketleri ayrıştırıcı için sabit.
+        sys_prefix = f"[System Rule]\n{system_prompt}\n\n" if system_prompt else ""
+        pdf_rule = (
+            "\n\n[PDF Rule] This order involves producing a PDF: do NOT write an fpdf2/reportlab script from scratch and do not embed images in the PDF (none needed). "
+            "Use the ready-made corporate-template tool `/home/efe/Desktop/jev/jrc_pdf.py`:\n"
+            "- To turn an existing order into a PDF: `/home/efe/Desktop/jev/projeler/odoo/.venv/bin/python /home/efe/Desktop/jev/jrc_pdf.py --emir <N> [--telegram]`\n"
+            "- To turn your Markdown/table/report content into a PDF: write it to a `.md` file, then run "
+            "`/home/efe/Desktop/jev/projeler/odoo/.venv/bin/python /home/efe/Desktop/jev/jrc_pdf.py --girdi <report.md> --baslik \"<Title>\" --cikti /home/efe/Desktop/jev/artifacts/<file>.pdf [--telegram]`."
+            if "pdf" in (task or "").lower()
+            else ""
+        )
+        rule_footer = (
+            f"{pdf_rule}\n\n[Memory & Result Rule] Do not read the whole `.jrc_context.md` file. "
+            f"Available categories ({len(jrc_context.CATEGORY_NAMES)}): {all_cats_csv}. "
+            f"First decide which of these categories the order belongs to "
+            f"(pre-selected: {cats_csv}; if it also belongs to another category, check the last 5 orders in `context_hafiza/<category>_context_hafiza.md`) "
+            f"and carry out the order using the last-5-orders context of `{cat_files_csv}` above. "
+            f"Follow the category manager rules; if a request conflicts with a rule, say so before applying it. "
+            f"When done, write your FINAL ANSWER IN TURKISH for the JRC web console 'İşlem Sonucu': a clear, detailed summary "
+            f"in full sentences of what you did and what you found. "
+            f"At the very end, add a one-line short result note for the category memory (`context_hafıza` and `<kategoriismi>_context_hafiza`) "
+            f"in exactly this format (tag names unchanged, note in Turkish):\n"
+            f"[KATEGORI: {cats_csv}]\n"
+            f"[SONUC_NOTU: <short one-line result note, no details>]"
+        )
+        task_payload = f"{sys_prefix}{cat_block}\n\n{resolved_task}{rule_footer}"
     if print_mode:
         cmd.extend(["-p", task_payload])
     else:
@@ -446,14 +466,18 @@ def print_banner(decision: dict[str, Any], cmd: list[str], cwd: Path | None = No
     mem = jrc_context.get_workspace_memory_summary(target_dir)
     mem_tag = f" · {mem['task_count']} görev kayıtlı" if mem["has_memory"] else " · yeni başlatıldı"
 
-    m = decision["metrics"]
-    tool_badge = f"{green}claude{reset}" if decision["tool"] == "claude" else f"{cyan}agy{reset}"
+    m = decision.get("metrics") or {}
+    cats = decision.get("categories") or jrc_context.classify_task_categories("", cwd=target_dir)
+    cats_label = ", ".join(f"{c}_context_hafiza" for c in cats)
+    tool_badge = (f"{green}claude{reset}" if decision["tool"] == "claude"
+                  else f"{yellow}ollama{reset}" if decision["tool"] == "ollama" else f"{cyan}agy{reset}")
     print(
         f"{bold}⚡ Jev Router{reset} {dim}[{decision['decision_model']} · {decision['latency_ms']} ms]{reset}\n"
         f"  ├─ Araç & Model : {tool_badge} → {bold}{decision['model']}{reset} ({decision['label']})\n"
         f"  ├─ Efor & Risk  : effort={yellow}{decision['effort']}{reset} | "
-        f"karmaşıklık={m['complexity_level']} ({m['complexity_score']}) | "
-        f"kritiklik={m['critical_probability']}\n"
+        f"karmaşıklık={m.get('complexity_level', '-')} ({m.get('complexity_score', 0)}) | "
+        f"kritiklik={m.get('critical_probability', 0)}\n"
+        f"  ├─ Kategori Haf.: {cyan}{cats_label}{reset} {dim}[son {jrc_context.CATEGORY_LAST_N} emir]{reset}\n"
         f"  ├─ Ortak Hafıza : {green}.jrc_context.md{reset} {dim}[Git-free{mem_tag}]{reset}\n"
         f"  └─ Komut        : {dim}{' '.join(
             [repr(a[:60] + ('…' if len(a) > 60 else '')) if ' ' in a else a for a in cmd]
@@ -573,6 +597,29 @@ def main() -> int:
     if args.cwd:
         os.chdir(target_cwd)
 
+    try:
+        import jrc_pdf
+        fast_pdf = jrc_pdf.parse_fast_emir_pdf_request(task_text)
+    except Exception:
+        fast_pdf = None
+
+    if fast_pdf is not None:
+        target_no, send_tg = fast_pdf
+        print(f"⚡ Sıfır-LLM Hızlı PDF Kancası (jrc_pdf.py): emir{target_no} PDF üretiliyor...", flush=True)
+        rc, fast_summary, _ = jrc_pdf.run_fast_emir_pdf_cli(target_no, send_telegram=send_tg)
+        print(fast_summary, flush=True)
+        try:
+            jrc_context.record_order_result(
+                target_cwd,
+                task=task_text,
+                result_text=fast_summary,
+                categories=decision.get("categories"),
+            )
+            jrc_context.sync_workspace_memory(target_cwd)
+        except Exception:
+            pass
+        return rc
+
     if jrc_director.active_for(decision):
         # jrc motoru/modeli seçti; işin nasıl yapılacağını ve hafıza notunu yönetici (Opus) yönetir.
         rc = jrc_director.run(
@@ -584,6 +631,26 @@ def main() -> int:
             prefetch=prefetch,
         )
         try:
+            jrc_context.sync_workspace_memory(target_cwd)
+        except Exception:
+            pass
+        return rc
+
+    if args.print_mode:
+        rc, tail, _ = jrc_director.run_cmd_with_timeout(
+            cmd,
+            target_cwd,
+            capture=True,
+            timeout_s=jrc_director.job_timeout(),
+            stdin=subprocess.DEVNULL,
+        )
+        try:
+            jrc_context.record_order_result(
+                target_cwd,
+                task=task_text,
+                result_text=tail,
+                categories=decision.get("categories"),
+            )
             jrc_context.sync_workspace_memory(target_cwd)
         except Exception:
             pass

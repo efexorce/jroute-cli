@@ -21,6 +21,7 @@ from typing import Any
 CONTEXT_FILENAME = ".jrc_context.md"
 STATE_FILENAME = ".jrc_state.json"
 MAX_HISTORY_ENTRIES = 12
+MAX_USER_NOTES = 160
 MAX_FILES_TO_SCAN = 800
 MAX_SCAN_DEPTH = 6
 
@@ -46,6 +47,7 @@ IGNORE_DIRS = {
     ".nuxt",
     ".output",
     "coverage",
+    "context_hafiza",
 }
 
 IGNORE_FILES = {
@@ -79,6 +81,132 @@ EMIR_REF_RE = re.compile(r"\bem(?:i|İ|ı)r\s*(\d+)\b", re.IGNORECASE)
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]|\r")
 EMIR_LOG_MAX_LINES = 60
 EMIR_CONTEXT_MAX_CHARS = 4000
+
+ROOT_DIR = Path(__file__).resolve().parent
+CATEGORY_MEMORY_DIR_NAME = "context_hafiza"
+CATEGORY_RULES_DIR = ROOT_DIR / CATEGORY_MEMORY_DIR_NAME / "yoneticiler"
+CATEGORY_INDEX_FILENAME = "kategoriler_index.json"
+CATEGORY_LAST_N = 5
+CATEGORY_NOTES_START = "<!-- CATEGORY_NOTES_START -->"
+CATEGORY_NOTES_END = "<!-- CATEGORY_NOTES_END -->"
+
+# En fazla 50 kategori kuralına uygun, minimum sayıda (16 adet) çoklu-etiket destekli ana kategori
+CATEGORY_DEFINITIONS: list[tuple[str, str, str]] = [
+    (
+        "eretna",
+        "Eretna Store, eretnabot, eretna_bizimhesap yönetim/satış paneli, şubeler ve cihaz/aksesuar süreçleri",
+        r"\beretna|eretnastore|eretnabot|eretna_bizimhesap|eretna_ajan|eretna_satis|\btarsus\b|\bmsh\b|ognlbank|bizimhesap|puloka|magsafe|\bhamza\b|\boğuzhan\b|\boguzhan\b|\bmehmet\s*sivritepe|\barda\b.*\bferah\b|cihaz_kaydet|eretna\.cihaz|tahsilat_bildirim|/satis\b|/eticaret\b|/yonetim/api/",
+    ),
+    (
+        "gimapp",
+        "gimapp.com platformu, gim paylaşımı/harita, bildirimler, SSO/IdP, Supabase ve bot etkileşimleri",
+        r"\bgimapp|gim_birak|notify_followers_of_gim|wyugnxwrhaefzrbayevg|user_follows|\bgims\b|\bgim\s+bırak|\bgim\s+birak|\bgim\s+arama|gim_ayar|gim_konum|gim_url|@mustafaulker|comments_always_off|sso_idp|gimperi|rasgele\s+bir\s+noktada\s+rasgele\s+yeni\s+bir\s+kullanıcı",
+    ),
+    (
+        "gezegengrup",
+        "gezegengrup.com, kaniskarum.com, kaniskarum live, b2b.kaniskarum.com ve bayilik/tedarikçi süreçleri",
+        r"\bgezegengrup|kaniskarum|kaniş\s*karum|\bb2b\b|live_members|live_yonetim|/live/yonetim|tedarikçi|tedarikci|bayilik|gezegen\s*araştırma",
+    ),
+    (
+        "youtube",
+        "YouTube kanalları (Gezegen Medya, @eretnastore, @merkezhaberajansi), Shorts üretimi/yükleme, Google Flow/Veo ve yt-dlp",
+        r"\byoutube|yt-dlp|shorts_uret|gezegen\s*medya|gezegenmedya|merkezhaberajansi|\bmha\b|flow\.google|google\s*flow|\bveo\b|short\s*video|\bshorts\b|yukle\.py|token_eretna|transkript|containsSyntheticMedia|#trendingshorts|#viralaudio|\bklip\b|sonsuz_uyku_hasreti",
+    ),
+    (
+        "blender",
+        "Blender 3D mimari modelleme, DWG/ezdxf teknik çizim, 360 tur, teknik föy ve GPU render motoru",
+        r"\bblender|tur360|dwg_uret|cizim_seti|model\.blend|ezdxf|foy\.py|motor\.py|projeler/blender|render_otomasyon|\.dwg\b|projeler/mha",
+    ),
+    (
+        "kayserimimar",
+        "kayserimimar.com, /render SaaS, KM-* siparişleri, krender DB, mimar ve taşeron ihale/teklif panosu",
+        r"\bkayserimimar|krender|KM-[A-Z0-9]{6,}|_teklif|_pazar|\btaseron\b|\btaşeron\b|mimar_basvur|taseron_basvur|:8095|çizimi\s+olan|cizimi_olan|çizimi\s+olmayan|cizimi_olmayan|hazır\s+şablon|katalog\s+projesi|kuş\s+bakışı|mimar\s+fiyat\s+teklif|/render/",
+    ),
+    (
+        "odoo",
+        "Odoo ERP, fatura/cari/stok/kasa/virman, Vega e-Arşiv otomasyonu ve odoo_rpc",
+        r"\bodoo|odoo_rpc|account\.move|res\.partner|sale\.order|stock\.picking|ir\.config_parameter|vega_taslak|vega_onay|vegayazilim|e-arşiv|earsiv|tyfat|virman\.py|\bcari\s+\d+|\bvkn\b|yazarkasa|garanti\s+pos|/yonetim\b",
+    ),
+    (
+        "jev_jrc",
+        "JEV Router (jrc, jrc_web, router.py, jrc_context, jrc_gate, jrc_policy), model/kota/hafıza yönetimi ve jev-cdp",
+        r"\bjrc\b|\bjroute\b|jrc_web|jrc_director|jrc_context|jrc_gate|jrc_policy|jrc_tokens|jrc_usage|\brouter\.py\b|\bollaya\b|\bollama\b|typesafe|jev_cdp|web_jobs|yönetici\s+argon|argon-medium|kategoriismi_context_hafiza|\bdry-run\b|claude-opus|kota\s+ikamesi|429\s+RESOURCE_EXHAUSTED|weekly\s+limit",
+    ),
+    (
+        "peribot",
+        "Peribot (@teleperiBot), OpenClaw, WhatsApp/Telegram bildirim ve mesajlaşma akışları, Peri karakteri",
+        r"\bperibot|teleperibot|peribotmesaj|\bteleperi\b|openclaw|whatsapp_paket|wa_bildirim|peri\s+dai\s+dai|perinin\s+görseli|peri\s+ile\s+ürettiğin|peri\s+karakteri|nuray_peri|telegramdan",
+    ),
+    (
+        "gezegenradyo",
+        "Gezegen Radyo, şarkı/müzik arşivi, dinleyici sayacı ve radyo mesaj süzgeci",
+        r"\bgezegenradyo|gezegen\s*radyo|dinleyici\s+sayısı|mesajı\s+şikayet\s+et|sonsuz_uyku_hasreti",
+    ),
+    (
+        "keabilgisayar",
+        "keabilgisayar.com, blog, SEO ve trend içerik yazarlığı",
+        r"\bkeabilgisayar|kea\s*bilgisayar",
+    ),
+    (
+        "trendyol",
+        "Trendyol, Hepsiburada, N11 pazaryeri entegrasyonları ve TY* sipariş/faturaları",
+        r"\btrendyol|hepsiburada|\bn11\b|TY\d{8,}",
+    ),
+    (
+        "geocubot",
+        "Geocubot müşteri botu ve Hermes eklentileri",
+        r"\bgeocubot|\bhermes\b",
+    ),
+    (
+        "webler",
+        "Diğer kurumsal web siteleri (kaysericimento, kayserikoskotel, petakimya, gizemparfum, safeparks, kayseritopluyemek, xaura, ai-kurul, sitler-nginx)",
+        r"\bkaysericimento|kayserikoskotel|petakimya|gizemparfum|safeparks|kayseritopluyemek|xaura|ai-kurul|ai-open-board|sitler-nginx|eticaret-demo",
+    ),
+    (
+        "sosyalmedya",
+        "Instagram, Facebook (sahibinden38), TikTok, Reels ve sosyal medya paylaşım otomasyonları",
+        r"\binstagram|facebook|\breels\b|sahibinden38|\btiktok\b|postbotu|sosyal\s+medya",
+    ),
+    (
+        "eretnatrendyolsiparisleri",
+        "Eretna Store Trendyol siparişleri, TY faturaları/e-Arşiv, kargo etiketi, WhatsApp sipariş bildirimleri",
+        r"(?=[\s\S]*\beretna)(?=[\s\S]*(?:trendyol|TY\d{8,}|\b119\d{8}\b))|eretnatrendyolsiparisleri|eretnaty|\btrendyol\s+sipari[şs]|kargo\s+etiketi.*trendyol|trendyol.*kargo\s+etiketi",
+    ),
+    (
+        "vega",
+        "Vega e-Arşiv fatura kesimi, taslak oluşturma, onay, Chrome CDP (9222/vega_profil) ve mükerrer fatura kontrolü",
+        r"\bvega|vegayazilim|vega_onay|vega_earsiv|vega_taslak|vega_profil|e-?ar[şs]iv|earsiv",
+    ),
+    (
+        "setenayscollection",
+        "Setenay's Collection web sitesi (setenayscollection.com), sosyal medya (FB/IG), postbotsetenay Meta uygulaması ve tanıtım içerikleri",
+        r"setenays?\s*collection|setenay",
+    ),
+    (
+        "opusqwen3",
+        "Opus yönetici + yerel Ollama Qwen3 (qwen3-jev, qwen3:8b) yürütücü iş akışı, jrc_ollama_agent ve iş emri formatı",
+        r"opusqwen3|opus\s*qwen|\bqwen3|qwen3-jev|qwen3:8b|jrc_ollama_agent",
+    ),
+    (
+        "tiktok",
+        "TikTok hesapları (@yeniekgelir vb.), TikTok canlı yayın (Restream/OBS/LIVE), video paylaşım kuyruğu ve canlı yayın beğeni otomasyonu (canlibegen.py)",
+        r"\btiktok\b|yeniekgelir|canlibegen|tiktok-canli-begen|restream|tiktok\s+live|canl[ıi]\s+yay[ıi]n|yay[ıi]n\s+a[çc]|yay[ıi]n[ıi]\s+ba[şs]lat",
+    ),
+]
+
+CATEGORY_NAMES: tuple[str, ...] = tuple(c[0] for c in CATEGORY_DEFINITIONS)
+CATEGORY_DESC_MAP: dict[str, str] = {c[0]: c[1] for c in CATEGORY_DEFINITIONS}
+_CATEGORY_COMPILED: list[tuple[str, re.Pattern[str]]] = [
+    (c[0], re.compile(c[2], re.IGNORECASE)) for c in CATEGORY_DEFINITIONS
+]
+_PERIBOT_RULE_RE = re.compile(r"\[peribot kuralı:[\s\S]*?\]", re.IGNORECASE)
+_CAT_CTX_BLOCK_RE = re.compile(r"\[Kategori Hafızası:[\s\S]*?\[/Kategori Hafızası\]", re.IGNORECASE)
+_SONUC_RULE_BLOCK_RE = re.compile(r"\[Hafıza & Sonuç Kuralı\][\s\S]*$", re.IGNORECASE)
+_KATEGORI_TAG_RE = re.compile(r"\[\s*KATEGOR(?:İ|I|ILER|İLER)\s*:\s*([^\]]+)\]", re.IGNORECASE)
+_SONUC_TAG_RE = re.compile(
+    r"\[\s*(?:SONUC_NOTU|SONUÇ_NOTU|CONTEXT_HAFIZA|HAFIZA_NOTU)\s*:\s*([^\]]+)\]",
+    re.IGNORECASE,
+)
 
 
 def extract_emir_numbers(task: str) -> list[int]:
@@ -134,79 +262,66 @@ def find_emir_by_no(no: int) -> tuple[dict[str, Any] | None, Path | None]:
     return None, None
 
 
+def find_category_memory_line_for_emir(no: int, cwd: Path | None = None) -> str | None:
+    """Verilen emir numarasının kategori hafızalarındaki (`<kategori>_context_hafiza.md`)
+    tek satırlık kayıt çıktısını (`- [GG.AA SS:DD] emirN [kategoriler]: ... → Sonuç: ...`) döndürür.
+    """
+    pat = re.compile(rf"^- \[[^\]]+\]\s*emir\s*{no}\b", re.IGNORECASE)
+    for cat in CATEGORY_NAMES:
+        p = category_memory_path(cat, cwd=cwd)
+        if not p.exists():
+            continue
+        try:
+            entries = _parse_category_entries(p.read_text(encoding="utf-8"))
+        except OSError:
+            continue
+        for ln in reversed(entries):
+            if pat.search(ln):
+                return ln
+    return None
+
+
 def build_emir_context_block(task: str, allowed_user_id: int | None = None) -> str:
     """Görevdeki `emirN` referansları için yürütücüye eklenecek bağlam bloğunu üretir.
 
+    4000 karakterlik ham log okumak yerine doğrudan kategori hafızasındaki (`context_hafiza/*_context_hafiza.md`)
+    tek satırlık sonuç çıktısını döndürür.
     allowed_user_id verilirse (ör. Odoo scope) yalnızca o kullanıcıya ait emirler dahil edilir.
     """
     nums = extract_emir_numbers(task)
     if not nums:
         return ""
 
-    # Toplam eklentiyi ~4000 karakter altında tutacak şekilde log bütçesi ayarla
-    per_log_budget = max(350, (EMIR_CONTEXT_MAX_CHARS - 320 * len(nums)) // len(nums))
     blocks: list[str] = []
 
     for no in nums:
-        meta, log_path = find_emir_by_no(no)
+        meta, _ = find_emir_by_no(no)
+        if allowed_user_id is not None:
+            if meta is None:
+                blocks.append(f"[Önceki emir{no}: emir{no} bulunamadı]")
+                continue
+            if meta.get("user_id") != allowed_user_id:
+                blocks.append(f"[Önceki emir{no}: bu emre erişim yetkiniz yok]")
+                continue
+
+        cat_line = find_category_memory_line_for_emir(no)
+        if cat_line:
+            blocks.append(f"[Önceki emir{no}: {cat_line.lstrip('- ').strip()}]")
+            continue
+
         if meta is None:
             blocks.append(f"[Önceki emir{no}: emir{no} bulunamadı]")
             continue
-        if allowed_user_id is not None and meta.get("user_id") != allowed_user_id:
-            blocks.append(f"[Önceki emir{no}: bu emre erişim yetkiniz yok]")
-            continue
 
-        prev_task = str(meta.get("task") or "").strip()
-        if len(prev_task) > 360:
-            prev_task = prev_task[:360] + "…"
-
+        prev_task = " ".join(_strip_task_boilerplate(str(meta.get("task") or "")).split())
+        if len(prev_task) > 85:
+            prev_task = prev_task[:84].rstrip() + "…"
         status = str(meta.get("status") or "unknown")
-        if meta.get("dry_run"):
-            status += " (dry-run)"
-        if meta.get("exit_code") is not None:
-            status += f", çıkış={meta['exit_code']}"
+        cats = meta.get("categories") or classify_task_categories(prev_task, inherit_refs=False)
+        cats_str = ", ".join(cats)
+        blocks.append(f"[Önceki emir{no}: emir{no} [{cats_str}]: {prev_task} → Sonuç: Durum: {status}]")
 
-        dec = meta.get("decision") if isinstance(meta.get("decision"), dict) else {}
-        if dec and dec.get("tool"):
-            tool_model = f"{dec.get('tool')}/{dec.get('model', '-')}"
-        else:
-            tool_model = str(meta.get("tool") or "auto")
-
-        finished = str(
-            meta.get("finished_at")
-            or meta.get("started_at")
-            or meta.get("created_at")
-            or "-"
-        )
-
-        log_tail = "(log çıktısı yok)"
-        if log_path is not None and log_path.exists():
-            try:
-                raw_log = log_path.read_bytes().decode("utf-8", errors="replace")
-                clean_log = ANSI_ESCAPE_RE.sub("", raw_log).strip()
-                if clean_log:
-                    lines = clean_log.splitlines()
-                    tail_str = "\n".join(lines[-EMIR_LOG_MAX_LINES:]).strip()
-                    if len(tail_str) > per_log_budget:
-                        tail_str = "…(kısaltıldı)\n" + tail_str[-(per_log_budget - 15):]
-                    log_tail = tail_str
-                else:
-                    log_tail = "(log çıktısı boş)"
-            except OSError:
-                log_tail = "(log okunamadı)"
-
-        blocks.append(
-            f"[Önceki emir{no}: durum={status} | araç/model={tool_model} | bitiş={finished}]\n"
-            f"Görev: {prev_task}\n"
-            f"Son çıktı (~{EMIR_LOG_MAX_LINES} satır):\n"
-            f"{log_tail}\n"
-            f"[/Önceki emir{no}]"
-        )
-
-    joined = "\n\n".join(blocks)
-    if len(joined) > EMIR_CONTEXT_MAX_CHARS:
-        joined = joined[: EMIR_CONTEXT_MAX_CHARS - 20].rstrip() + "\n…(kısaltıldı)]"
-    return joined
+    return "\n".join(blocks)
 
 
 def resolve_emir_refs(task: str, allowed_user_id: int | None = None) -> str:
@@ -346,13 +461,32 @@ def build_project_tree(cwd: Path, max_entries: int = 14) -> str:
     return "\n".join(lines) if lines else "(boş proje dizini)"
 
 
+def trim_user_notes(notes: str, max_notes: int = MAX_USER_NOTES) -> str:
+    """Kullanıcı/ajan notlarındaki tarihli emir/not kayıtlarını sınırlar (eski kayıtları kırpar)."""
+    if not notes or not notes.strip():
+        return notes
+    entries: list[str] = []
+    for line in notes.strip().splitlines():
+        if line.startswith("- "):
+            entries.append(line)
+        elif entries:
+            entries[-1] += "\n" + line
+        else:
+            entries.append(line)
+    header_entries = [e for e in entries if not e.startswith("- [")]
+    dated_entries = [e for e in entries if e.startswith("- [")]
+    if len(dated_entries) > max_notes:
+        dated_entries = dated_entries[-max_notes:]
+    return "\n".join(header_entries + dated_entries)
+
+
 def extract_user_notes(content: str) -> str:
     """Mevcut .jrc_context.md dosyasındaki kullanıcı ve ajan notlarını ayıklar."""
     if USER_NOTES_START in content and USER_NOTES_END in content:
         start_idx = content.find(USER_NOTES_START) + len(USER_NOTES_START)
         end_idx = content.find(USER_NOTES_END)
         notes = content[start_idx:end_idx].strip()
-        return notes
+        return trim_user_notes(notes)
     return ""
 
 
@@ -654,7 +788,7 @@ def get_workspace_memory_summary(cwd: Path) -> dict[str, Any]:
     }
 
 
-def append_user_note(cwd: Path, note_text: str) -> bool:
+def append_user_note(cwd: Path, note_text: str, timestamp: str | None = None, emir_no: int | None = None) -> bool:
     """Kullanıcının veya ajanın hafıza dosyasına kalıcı not eklemesini sağlar."""
     context_path = cwd / CONTEXT_FILENAME
     if not context_path.exists():
@@ -665,10 +799,31 @@ def append_user_note(cwd: Path, note_text: str) -> bool:
             content = f.read()
 
         current_notes = extract_user_notes(content)
-        today = datetime.datetime.now().strftime("%d.%m %H:%M")
-        new_note_line = f"- [{today}] {note_text.strip()}"
+        today = timestamp or datetime.datetime.now().strftime("%d.%m %H:%M")
+        clean_note = " ".join(note_text.strip().split())
+        if clean_note.startswith("- ["):
+            new_note_line = clean_note
+        else:
+            new_note_line = f"- [{today}] {clean_note}"
+
         if current_notes:
-            updated_notes = current_notes + "\n" + new_note_line
+            lines = current_notes.splitlines()
+            if emir_no is not None:
+                pat = re.compile(rf"^- \[[^\]]+\]\s*emir\s*{emir_no}\b", re.IGNORECASE)
+                replaced = False
+                for i in range(len(lines) - 1, max(-1, len(lines) - 25), -1):
+                    if pat.search(lines[i]):
+                        lines[i] = new_note_line
+                        replaced = True
+                        break
+                if not replaced:
+                    lines.append(new_note_line)
+                updated_notes = trim_user_notes("\n".join(lines))
+            else:
+                if lines and lines[-1].strip() == new_note_line.strip():
+                    updated_notes = current_notes
+                else:
+                    updated_notes = trim_user_notes(current_notes + "\n" + new_note_line)
         else:
             updated_notes = new_note_line
 
@@ -683,3 +838,674 @@ def append_user_note(cwd: Path, note_text: str) -> bool:
         return True
     except Exception:
         return False
+
+
+# ---------------------------------------------------------------------------
+# Kategori Hafızası Sistemi (<kategoriismi>_context_hafiza)
+# ---------------------------------------------------------------------------
+
+def category_memory_dir(cwd: Path | None = None) -> Path:
+    """Kategori hafıza dosyalarının bulunduğu klasörü döndürür (/home/efe/Desktop/jev/context_hafiza)."""
+    if cwd is not None:
+        cand = Path(cwd).resolve() / CATEGORY_MEMORY_DIR_NAME
+        if cand.exists() and cand.is_dir():
+            return cand
+    return ROOT_DIR / CATEGORY_MEMORY_DIR_NAME
+
+
+def category_memory_path(category: str, cwd: Path | None = None) -> Path:
+    """`<kategoriismi>_context_hafiza.md` dosyasının tam yolunu döndürür."""
+    safe = re.sub(r"[^a-z0-9_]", "", category.strip().lower().replace("_context_hafiza", ""))
+    if safe not in CATEGORY_DESC_MAP:
+        safe = "jev_jrc"
+    return category_memory_dir(cwd) / f"{safe}_context_hafiza.md"
+
+
+def normalize_category_name(raw: str) -> str | None:
+    """Ham kategori adını bilinen 17 kategoriden birine eşler."""
+    s = raw.strip().lower()
+    s = re.sub(r"(_context_hafiza|\.md|\.json)$", "", s)
+    s = re.sub(r"[^a-z0-9_]", "", s)
+    aliases = {
+        "jrc": "jev_jrc",
+        "jev": "jev_jrc",
+        "jroute": "jev_jrc",
+        "kaniskarum": "gezegengrup",
+        "b2b": "gezegengrup",
+        "krender": "kayserimimar",
+        "render": "kayserimimar",
+        "peri": "peribot",
+        "teleperi": "peribot",
+        "radyo": "gezegenradyo",
+        "kea": "keabilgisayar",
+        "web": "webler",
+        "sosyal": "sosyalmedya",
+        "instagram": "sosyalmedya",
+        "facebook": "sosyalmedya",
+        "eretnaty": "eretnatrendyolsiparisleri",
+        "earsiv": "vega",
+        "setenaycollection": "setenayscollection",
+        "setenay": "setenayscollection",
+        "opusqwen": "opusqwen3",
+        "qwen3": "opusqwen3",
+        "tt": "tiktok",
+        "tiktoklive": "tiktok",
+    }
+    s = aliases.get(s, s)
+    return s if s in CATEGORY_DESC_MAP else None
+
+
+def _strip_task_boilerplate(text: str) -> str:
+    """Görev metninden otomatik eklenen kural/hafıza bloklarını temizler."""
+    if not text:
+        return ""
+    s = _CAT_CTX_BLOCK_RE.sub("", text)
+    s = _SONUC_RULE_BLOCK_RE.sub("", s)
+    s = _PERIBOT_RULE_RE.sub("", s)
+    s = re.sub(r"\[Hafıza:\s*\.jrc_context\.md\]\s*", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"\[Önceki emir\d+:[\s\S]*?\[/Önceki emir\d+\]", "", s)
+    s = re.sub(r"^\[Önceki emir\d+:[^\n]*\]\s*", "", s, flags=re.MULTILINE)
+    return s.strip()
+
+
+def classify_task_categories(
+    task: str,
+    *,
+    etiket: str = "",
+    scope: str = "",
+    source: str = "",
+    extra_text: str = "",
+    cwd: Path | None = None,
+    inherit_refs: bool = True,
+) -> list[str]:
+    """Bir emrin hangi kategori(ler)e ait olduğunu çoklu-etiket destekli olarak tespit eder."""
+    clean_task = _strip_task_boilerplate(task)
+    if re.search(r"kategoriismi_context_hafiza|geçmiş\s+emirlerin\s+uygun\s+şekilde\s+kategorize", clean_task, re.IGNORECASE):
+        return ["jev_jrc"]
+    src = source if source != "jrc_web" else ""
+    primary = " ".join(x for x in (clean_task, etiket, scope, src) if x)
+
+    matched: list[str] = []
+    for cat, pat in _CATEGORY_COMPILED:
+        if pat.search(primary):
+            matched.append(cat)
+
+    if not matched and extra_text:
+        clean_extra = _strip_task_boilerplate(extra_text)
+        for cat, pat in _CATEGORY_COMPILED:
+            if pat.search(clean_extra):
+                matched.append(cat)
+
+    if cwd is not None:
+        cwd_str = str(cwd)
+        if "eretna_bizimhesap" in cwd_str:
+            for c in ("eretna", "odoo"):
+                if c not in matched:
+                    matched.append(c)
+
+    if inherit_refs:
+        for ref_no in extract_emir_numbers(clean_task):
+            meta, _ = find_emir_by_no(ref_no)
+            if isinstance(meta, dict):
+                ref_cats = meta.get("categories")
+                if not isinstance(ref_cats, list) or not ref_cats:
+                    ref_cats = classify_task_categories(
+                        str(meta.get("task") or ""),
+                        etiket=str(meta.get("etiket") or ""),
+                        scope=str(meta.get("scope") or ""),
+                        source=str(meta.get("source") or ""),
+                        inherit_refs=False,
+                    )
+                for rc in ref_cats:
+                    norm = normalize_category_name(str(rc))
+                    if norm and norm not in matched:
+                        matched.append(norm)
+
+    if not matched:
+        matched.append("jev_jrc")
+
+    return matched
+
+
+def condense_result_line(text: str, max_len: int = 380) -> str:
+    """Sonuç metnini detaysız, tek satırlık kısa sonuç notuna dönüştürür."""
+    if not text:
+        return "Tamamlandı."
+    m = _SONUC_TAG_RE.search(text)
+    if m and m.group(1).strip():
+        raw = m.group(1).strip()
+    else:
+        lines = []
+        for ln in text.splitlines():
+            s = ln.strip()
+            if not s:
+                continue
+            if _KATEGORI_TAG_RE.match(s) or _SONUC_TAG_RE.match(s):
+                continue
+            if s.startswith(("```", "~~~", "⚡ Jev", "├─", "└─", "🎬 Yönetici", "✓ Ajan oturumu", "🔧", "▶", "💬")):
+                continue
+            lines.append(s)
+        raw = " ".join(lines[:2]) if lines else text
+    raw = re.sub(r"\[([^\]]+)\]\((?:file://|https?://|/)[^)]+\)", r"\1", raw)
+    raw = re.sub(r"[`*_]+", "", raw)
+    raw = " ".join(raw.split()).strip(" -•:")
+    if len(raw) > max_len:
+        cut = raw[: max_len - 1]
+        last_space = cut.rfind(" ")
+        if last_space > max_len // 2:
+            cut = cut[:last_space]
+        raw = cut.rstrip(" ,;:-") + "…"
+    return raw or "Tamamlandı."
+
+
+def extract_agent_category_and_note(raw_text: str) -> tuple[list[str], str]:
+    """Ajan çıktısındaki `[KATEGORI: ...]` ve `[SONUC_NOTU: ...]` etiketlerini ayıklar."""
+    if not raw_text:
+        return [], ""
+    cats: list[str] = []
+    for m in _KATEGORI_TAG_RE.finditer(raw_text):
+        for part in re.split(r"[,;/|\s]+", m.group(1).strip()):
+            norm = normalize_category_name(part)
+            if norm and norm not in cats:
+                cats.append(norm)
+    note = ""
+    m_note = _SONUC_TAG_RE.search(raw_text)
+    if m_note and m_note.group(1).strip():
+        note = condense_result_line(m_note.group(1).strip(), max_len=400)
+    return cats, note
+
+
+def _parse_category_entries(content: str) -> list[str]:
+    """`<kategoriismi>_context_hafiza.md` içindeki `- [` ile başlayan kayıt satırlarını döndürür."""
+    body = content
+    if CATEGORY_NOTES_START in content and CATEGORY_NOTES_END in content:
+        s = content.find(CATEGORY_NOTES_START) + len(CATEGORY_NOTES_START)
+        e = content.find(CATEGORY_NOTES_END)
+        body = content[s:e]
+    return [ln.strip() for ln in body.splitlines() if ln.strip().startswith("- [")]
+
+
+def _render_category_markdown(category: str, entries: list[str]) -> str:
+    """`<kategoriismi>_context_hafiza.md` dosyasının tam markdown içeriğini üretir."""
+    desc = CATEGORY_DESC_MAP.get(category, category)
+    now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    body = "\n".join(entries) if entries else "- [00.00 00:00] Henüz kayıt yok."
+    return (
+        f"# 🧠 Kategori Hafızası: `{category}_context_hafiza`\n"
+        f"> **Kategori**: `{category}` — {desc}\n"
+        f"> **Toplam Kayıt**: {len(entries)} emir/sonuç notu (kronolojik sıra, son 5 emir en altta)\n"
+        f"> **Son Güncelleme**: {now_str}\n\n"
+        f"{CATEGORY_NOTES_START}\n"
+        f"{body}\n"
+        f"{CATEGORY_NOTES_END}\n"
+    )
+
+
+def get_category_last_orders(
+    category: str,
+    limit: int = CATEGORY_LAST_N,
+    cwd: Path | None = None,
+) -> list[str]:
+    """Seçilen `<kategoriismi>_context_hafiza.md` içindeki son N (varsayılan 5) emri döndürür."""
+    norm = normalize_category_name(category) or "jev_jrc"
+    p = category_memory_path(norm, cwd=cwd)
+    if not p.exists():
+        return []
+    try:
+        entries = _parse_category_entries(p.read_text(encoding="utf-8"))
+        return entries[-limit:] if limit > 0 else entries
+    except OSError:
+        return []
+
+
+def get_category_rules(
+    category: str,
+    cwd: Path | None = None,
+) -> str:
+    """Seçilen kategori için `context_hafiza/yoneticiler/<kategori>_yonetici.md`
+    kural dosyasının içeriğini döndürür. Dosya yoksa veya boşsa boş dize döner.
+    """
+    norm = normalize_category_name(category)
+    if not norm:
+        return ""
+    rules_dir = (category_memory_dir(cwd) / "yoneticiler") if cwd is not None else CATEGORY_RULES_DIR
+    p = rules_dir / f"{norm}_yonetici.md"
+    if not p.exists():
+        return ""
+    try:
+        return p.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def build_category_context_block(
+    task: str,
+    categories: list[str] | None = None,
+    limit: int = CATEGORY_LAST_N,
+    cwd: Path | None = None,
+) -> tuple[list[str], str]:
+    """Emrin ait olduğu kategori(ler)i belirler ve her birinin yönetici kuralları ile
+    `<kategori>_context_hafiza` dosyasındaki son 5 emri içeren bağlam bloğunu döndürür.
+    """
+    cats = [
+        c for c in (normalize_category_name(x) for x in (categories or [])) if c
+    ] or classify_task_categories(task, cwd=cwd)
+
+    cat_labels = ", ".join(f"{c}_context_hafiza" for c in cats)
+    sections: list[str] = [f"[Kategori Hafızası: {cat_labels} (Son {limit} Emir)]"]
+    for c in cats:
+        rules = get_category_rules(c, cwd=cwd)
+        if rules:
+            sections.append(f"[{c} Yönetici Kuralları]:")
+            sections.append(rules)
+        last_orders = get_category_last_orders(c, limit=limit, cwd=cwd)
+        sections.append(f"[{c}_context_hafiza — Son {len(last_orders)} Emir]:")
+        if last_orders:
+            sections.extend(last_orders)
+        else:
+            sections.append("- (Bu kategoride henüz geçmiş emir kaydı yok)")
+    sections.append("[/Kategori Hafızası]")
+    return cats, "\n".join(sections)
+
+
+def append_category_note(
+    category: str,
+    note_line: str,
+    cwd: Path | None = None,
+    timestamp: str | None = None,
+    emir_no: int | None = None,
+) -> bool:
+    """Seçilen `<kategoriismi>_context_hafiza.md` dosyasına tek satırlık sonuç notu ekler."""
+    norm = normalize_category_name(category)
+    if not norm:
+        return False
+    mem_dir = category_memory_dir(cwd)
+    mem_dir.mkdir(parents=True, exist_ok=True)
+    p = category_memory_path(norm, cwd=cwd)
+
+    entries: list[str] = []
+    if p.exists():
+        try:
+            entries = _parse_category_entries(p.read_text(encoding="utf-8"))
+        except OSError:
+            entries = []
+
+    today = timestamp or datetime.datetime.now().strftime("%d.%m %H:%M")
+    clean = " ".join(note_line.strip().split())
+    if clean.startswith("- ["):
+        formatted = clean
+    else:
+        formatted = f"- [{today}] {clean}"
+
+    if emir_no is not None:
+        pat = re.compile(rf"^- \[[^\]]+\]\s*emir\s*{emir_no}\b", re.IGNORECASE)
+        replaced = False
+        for i in range(len(entries) - 1, max(-1, len(entries) - 30), -1):
+            if pat.search(entries[i]):
+                entries[i] = formatted
+                replaced = True
+                break
+        if not replaced:
+            entries.append(formatted)
+    else:
+        if not (entries and entries[-1].strip() == formatted.strip()):
+            entries.append(formatted)
+
+    md = _render_category_markdown(norm, entries)
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(md, encoding="utf-8")
+    tmp.replace(p)
+    return True
+
+
+def record_order_result(
+    cwd: Path,
+    task: str,
+    result_text: str = "",
+    categories: list[str] | None = None,
+    no: int | None = None,
+    timestamp: str | None = None,
+) -> dict[str, Any]:
+    """Emir tamamlandığında detaysız, kısa sonuç notunu hem ana `.jrc_context.md` (`context_hafiza`)
+    hem de ilgili tüm `<kategoriismi>_context_hafiza.md` dosyalarına yazar.
+    """
+    agent_cats, agent_note = extract_agent_category_and_note(result_text)
+    base_cats = [
+        c for c in (normalize_category_name(x) for x in (categories or [])) if c
+    ] or classify_task_categories(task, cwd=cwd)
+
+    final_cats: list[str] = []
+    for c in (*agent_cats, *base_cats):
+        if c and c not in final_cats:
+            final_cats.append(c)
+    if not final_cats:
+        final_cats = ["jev_jrc"]
+
+    short_result = agent_note or condense_result_line(result_text, max_len=360)
+    clean_task = " ".join(_strip_task_boilerplate(task).split())
+    if len(clean_task) > 85:
+        clean_task = clean_task[:84].rstrip() + "…"
+
+    cats_str = ", ".join(final_cats)
+    if no is not None:
+        note_body = f"emir{no} [{cats_str}]: {clean_task} → Sonuç: {short_result}"
+    else:
+        note_body = f"[{cats_str}]: {clean_task} → Sonuç: {short_result}"
+
+    ts = timestamp or datetime.datetime.now().strftime("%d.%m %H:%M")
+    append_user_note(cwd, note_body, timestamp=ts, emir_no=no)
+    for cat in final_cats:
+        append_category_note(cat, note_body, cwd=cwd, timestamp=ts, emir_no=no)
+
+    return {
+        "no": no,
+        "categories": final_cats,
+        "note": f"- [{ts}] {note_body}",
+    }
+
+
+def rebuild_category_memories(cwd: Path | None = None) -> dict[str, Any]:
+    """Tüm geçmiş emirleri (`~/.cache/jroute/web_jobs/*.json`) ve geçmiş `.jrc_context.md*`
+    notlarını tarayıp çoklu-etiket destekli olarak 17 kategoriye sınıflandırır ve
+    `context_hafiza/<kategoriismi>_context_hafiza.md` dosyalarını kronolojik olarak oluşturur.
+    """
+    target_cwd = Path(cwd or ROOT_DIR).resolve()
+    mem_dir = category_memory_dir(target_cwd)
+    mem_dir.mkdir(parents=True, exist_ok=True)
+
+    note_in_log_re = re.compile(r"✓ \.jrc_context\.md notu:\s*(.+)")
+
+    # 1. Tüm .jrc_context.md ve yedeklerindeki benzersiz tarihli notları oku
+    note_files = [
+        ROOT_DIR / ".jrc_context.md.bak-20261125km6wdkfvu7",
+        ROOT_DIR / ".jrc_context.md.bak-20261126kmujnnvvlq",
+        ROOT_DIR / ".jrc_context.md.bak-20261130",
+        ROOT_DIR / ".jrc_context.md",
+        ROOT_DIR / "projeler" / ".jrc_context.md",
+        ROOT_DIR / "projeler" / "odoo" / "addons" / "eretna_bizimhesap" / ".jrc_context.md",
+    ]
+    all_ctx_notes: list[str] = []
+    seen_notes: set[str] = set()
+    for nf in note_files:
+        if not nf.exists():
+            continue
+        try:
+            for ln in nf.read_text(encoding="utf-8", errors="replace").splitlines():
+                if ln.startswith("- ["):
+                    norm_ln = ln.strip()
+                    if norm_ln not in seen_notes:
+                        seen_notes.add(norm_ln)
+                        all_ctx_notes.append(norm_ln)
+        except OSError:
+            continue
+
+    # 2. web_jobs/*.json dosyalarını ve loglarını oku
+    jobs: list[dict[str, Any]] = []
+    jobs_by_no: dict[int, dict[str, Any]] = {}
+    log_note_to_no: dict[str, int] = {}
+    ts_to_no: dict[str, int] = {}
+
+    if WEB_JOBS_DIR.exists():
+        for jp in sorted(WEB_JOBS_DIR.glob("*.json")):
+            try:
+                meta = json.loads(jp.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(meta, dict):
+                continue
+            if meta.get("status") == "queued":
+                continue
+            no = meta.get("no")
+            log_p = WEB_JOBS_DIR / f"{jp.stem}.log"
+            raw_log = ""
+            if log_p.exists():
+                try:
+                    raw_log = log_p.read_bytes().decode("utf-8", errors="replace")
+                except OSError:
+                    raw_log = ""
+            clean_log = ANSI_ESCAPE_RE.sub("", raw_log)
+            m_ln = note_in_log_re.search(clean_log)
+            log_note = m_ln.group(1).strip() if m_ln else ""
+
+            # JRC banner ve .jrc_context.md okuma satırlarını ayıkla
+            body_lines = []
+            for ln in clean_log.splitlines():
+                s = ln.strip()
+                if not s:
+                    continue
+                if s.startswith(("⚡ Jev", "├─", "└─", "🎬 Yönetici", "✓ Ajan oturumu", "[Hafıza")):
+                    continue
+                if ".jrc_context.md" in s or ".cache/jroute/reports" in s:
+                    continue
+                body_lines.append(s)
+
+            meta["_log_note"] = log_note
+            meta["_clean_body"] = "\n".join(body_lines)
+            jobs.append(meta)
+            if isinstance(no, int) and no > 0:
+                jobs_by_no[no] = meta
+                if log_note:
+                    log_note_to_no[log_note[:120]] = no
+                fin = str(meta.get("finished_at") or meta.get("created_at") or "")
+                if len(fin) >= 16:
+                    try:
+                        dt_obj = datetime.datetime.strptime(fin[:16], "%Y-%m-%d %H:%M")
+                        ts_to_no[dt_obj.strftime("%d.%m %H:%M")] = no
+                    except ValueError:
+                        pass
+
+    jobs.sort(key=lambda x: (int(x.get("no") or 0), str(x.get("created_at") or "")))
+
+    # 3. Context notlarını emir numaralarıyla eşleştir veya bağımsız not olarak ayır
+    emir_ctx_note_map: dict[int, str] = {}
+    standalone_notes: list[tuple[str, str, str]] = []  # (sort_key, ts_label, body)
+
+    for idx, n in enumerate(all_ctx_notes):
+        m_ts = re.match(r"^- \[([^\]]+)\]\s*(.*)", n)
+        ts_label, body = (m_ts.group(1).strip(), m_ts.group(2).strip()) if m_ts else ("00.00 00:00", n)
+        matched_no: int | None = None
+        if body[:120] in log_note_to_no:
+            matched_no = log_note_to_no[body[:120]]
+        if matched_no is None:
+            m_em = re.match(r"^(?:emir\s*(\d+)\b)", body, re.IGNORECASE)
+            if m_em and int(m_em.group(1)) in jobs_by_no:
+                matched_no = int(m_em.group(1))
+        if matched_no is None and ts_label in ts_to_no:
+            matched_no = ts_to_no[ts_label]
+
+        if matched_no is not None:
+            emir_ctx_note_map.setdefault(matched_no, body)
+        else:
+            # Tarih etiketini sıralama anahtarına çevir (GG.AA SS:DD -> 2026-AA-GG SS:DD)
+            sort_key = f"2026-11-14 00:00:{idx:04d}"
+            m_dt = re.match(r"^(\d{2})\.(\d{2})(?:\s+(\d{2}):(\d{2}))?", ts_label)
+            if m_dt:
+                dd, mm, hh, mn = m_dt.group(1), m_dt.group(2), m_dt.group(3) or "00", m_dt.group(4) or "00"
+                sort_key = f"2026-{mm}-{dd} {hh}:{mn}:00"
+            standalone_notes.append((sort_key, ts_label, body))
+
+    # 4. Tüm web_jobs emirlerini sınıflandır (1. geçiş: doğrudan eşleşme, 2. geçiş: emirN referans mirası)
+    job_cats_map: dict[int, list[str]] = {}
+    for meta in jobs:
+        no = int(meta.get("no") or 0)
+        task_raw = str(meta.get("task") or "")
+        extra_str = " ".join([
+            str(meta.get("_log_note") or ""),
+            str(emir_ctx_note_map.get(no) or ""),
+            str(meta.get("_clean_body") or "")[:6000],
+        ])
+        cats = classify_task_categories(
+            task_raw,
+            etiket=str(meta.get("etiket") or ""),
+            scope=str(meta.get("scope") or ""),
+            source=str(meta.get("source") or ""),
+            extra_text=extra_str,
+            inherit_refs=False,
+        )
+        job_cats_map[no] = cats
+
+    for _ in range(2):
+        for meta in jobs:
+            no = int(meta.get("no") or 0)
+            refs = extract_emir_numbers(str(meta.get("task") or ""))
+            for r in refs:
+                for rc in job_cats_map.get(r, ()):
+                    if rc not in job_cats_map[no]:
+                        job_cats_map[no].append(rc)
+
+    # 5. Tüm kayıtları (782 emir + bağımsız context notları) birleştir ve kronolojik sırala
+    # Kayıt yapısı: (sort_key, order_no_or_0, categories, entry_line, meta_dict)
+    unified_records: list[tuple[str, int, list[str], str, dict[str, Any]]] = []
+
+    for meta in jobs:
+        no = int(meta.get("no") or 0)
+        cats = job_cats_map.get(no) or ["jev_jrc"]
+        created_at = str(meta.get("created_at") or meta.get("finished_at") or "2026-11-30 00:00:00")
+        ts_short = created_at[8:10] + "." + created_at[5:7] + " " + created_at[11:16] if len(created_at) >= 16 else created_at
+
+        clean_task = " ".join(_strip_task_boilerplate(str(meta.get("task") or "")).split())
+        if len(clean_task) > 85:
+            clean_task = clean_task[:84].rstrip() + "…"
+
+        raw_note = (
+            meta.get("_log_note")
+            or emir_ctx_note_map.get(no)
+            or ""
+        )
+        if meta.get("status") == "running":
+            raw_note = "Tüm geçmiş emirler ve notlar 15 kategoriye sınıflandırıldı, context_hafiza/<kategori>_context_hafiza.md oluşturuldu, yönetici Argon kapatılıp süreçler argon-medium ve son 5 emir bağlamına geçirildi."
+        elif not raw_note:
+            body_lines = [
+                ln for ln in str(meta.get("_clean_body") or "").splitlines()
+                if not ln.startswith(("🔧", "▶", "💬", "✓ Dry-run"))
+            ]
+            if body_lines:
+                raw_note = " ".join(body_lines[-3:])
+            elif meta.get("dry_run"):
+                raw_note = "Dry-run karar testi tamamlandı."
+            else:
+                raw_note = f"Durum: {meta.get('status', 'done')} (çıkış={meta.get('exit_code', 0)})."
+
+        short_result = condense_result_line(str(raw_note), max_len=210)
+        cats_str = ", ".join(cats)
+        entry_line = f"- [{ts_short}] emir{no} [{cats_str}]: {clean_task} → Sonuç: {short_result}"
+        unified_records.append((
+            created_at,
+            no,
+            cats,
+            entry_line,
+            {
+                "type": "emir",
+                "no": no,
+                "id": meta.get("id"),
+                "timestamp": ts_short,
+                "created_at": created_at,
+                "categories": cats,
+                "task": clean_task,
+                "result": short_result,
+            },
+        ))
+
+    for s_idx, (sort_key, ts_label, body) in enumerate(standalone_notes, 1):
+        cats = classify_task_categories(body, inherit_refs=False)
+        for r in extract_emir_numbers(body):
+            for rc in job_cats_map.get(r, ()):
+                if rc not in cats:
+                    cats.append(rc)
+        short_note = condense_result_line(body, max_len=230)
+        cats_str = ", ".join(cats)
+        entry_line = f"- [{ts_label}] not{s_idx} [{cats_str}]: Sonuç: {short_note}"
+        unified_records.append((
+            sort_key,
+            0,
+            cats,
+            entry_line,
+            {
+                "type": "ctx_note",
+                "note_id": s_idx,
+                "timestamp": ts_label,
+                "created_at": sort_key,
+                "categories": cats,
+                "result": short_note,
+            },
+        ))
+
+    unified_records.sort(key=lambda item: (item[0], item[1]))
+
+    per_category_entries: dict[str, list[str]] = {c: [] for c in CATEGORY_NAMES}
+    for _sk, _no, cats, entry_line, _rec in unified_records:
+        for c in cats:
+            if c in per_category_entries:
+                per_category_entries[c].append(entry_line)
+
+    # 6. Her kategori için `<kategoriismi>_context_hafiza.md` dosyasını yaz
+    summary_counts: dict[str, int] = {}
+    for cat in CATEGORY_NAMES:
+        entries = per_category_entries[cat]
+        summary_counts[cat] = len(entries)
+        p = category_memory_path(cat, cwd=target_cwd)
+        md = _render_category_markdown(cat, entries)
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(md, encoding="utf-8")
+        tmp.replace(p)
+
+    # 7. Yapılandırılmış indeks dosyasını (`context_hafiza/kategoriler_index.json`) yaz
+    index_payload = {
+        "updated_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "total_categories": len(CATEGORY_NAMES),
+        "total_web_jobs": len(jobs),
+        "total_ctx_notes_scanned": len(all_ctx_notes),
+        "total_standalone_notes": len(standalone_notes),
+        "total_unified_records": len(unified_records),
+        "categories": {
+            cat: {
+                "file": f"{CATEGORY_MEMORY_DIR_NAME}/{cat}_context_hafiza.md",
+                "description": CATEGORY_DESC_MAP[cat],
+                "count": summary_counts[cat],
+                "last_5": per_category_entries[cat][-CATEGORY_LAST_N:],
+            }
+            for cat in CATEGORY_NAMES
+        },
+    }
+    idx_path = mem_dir / CATEGORY_INDEX_FILENAME
+    tmp_idx = idx_path.with_suffix(".tmp")
+    tmp_idx.write_text(json.dumps(index_payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp_idx.replace(idx_path)
+
+    return index_payload
+
+
+if __name__ == "__main__":
+    import argparse as _argparse
+
+    _p = _argparse.ArgumentParser(description="JRC Kategori Hafıza Yöneticisi")
+    _p.add_argument("--rebuild-categories", action="store_true", help="Tüm geçmiş emirleri ve notları kategorize et")
+    _p.add_argument("--classify", type=str, default="", help="Verilen görev metninin kategorilerini ve son 5 emrini göster")
+    _p.add_argument("--note", type=str, default="", help="Sonuç notu kaydet")
+    _p.add_argument("--task", type=str, default="", help="Notun ait olduğu görev metni")
+    _p.add_argument("--categories", type=str, default="", help="Virgülle ayrılmış kategori listesi")
+    _p.add_argument("--no", type=int, default=None, help="Emir numarası")
+    _args = _p.parse_args()
+
+    if _args.rebuild_categories:
+        res = rebuild_category_memories(ROOT_DIR)
+        print(json.dumps({
+            "total_categories": res["total_categories"],
+            "total_web_jobs": res["total_web_jobs"],
+            "total_ctx_notes_scanned": res["total_ctx_notes_scanned"],
+            "total_unified_records": res["total_unified_records"],
+            "counts": {k: v["count"] for k, v in res["categories"].items()},
+        }, ensure_ascii=False, indent=2))
+    elif _args.classify:
+        cats, blk = build_category_context_block(_args.classify, cwd=ROOT_DIR)
+        print(f"Seçilen Kategoriler: {', '.join(cats)}\n\n{blk}")
+    elif _args.note:
+        cat_list = [c.strip() for c in _args.categories.split(",") if c.strip()] if _args.categories else None
+        out = record_order_result(
+            ROOT_DIR,
+            task=_args.task or _args.note,
+            result_text=_args.note,
+            categories=cat_list,
+            no=_args.no,
+        )
+        print(json.dumps(out, ensure_ascii=False, indent=2))

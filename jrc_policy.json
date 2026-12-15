@@ -1,28 +1,29 @@
 {
-  "engine": "auto",
+  "engine": "agy",
   "analysis_timeout_s": 20,
-  "fallback_route": "agy_argon",
+  "fallback_route": "agy_neon",
   "default": {
+    "effort": "medium",
     "max_effort": "high"
   },
   "sources": {
     "geocubot": {
-      "pin": "claude_haiku",
+      "pin": "agy_flash",
       "effort": "low",
       "max_effort": "low"
     },
     "geocubot_yedek": {
-      "pin": "claude_haiku",
+      "pin": "agy_flash",
       "effort": "low",
       "max_effort": "low"
     },
     "finansci": {
-      "pin": "claude_haiku",
+      "pin": "agy_flash",
       "effort": "low",
       "max_effort": "medium"
     },
     "urun_aciklama": {
-      "pin": "claude_haiku",
+      "pin": "agy_flash",
       "effort": "low",
       "max_effort": "medium"
     },
@@ -52,23 +53,23 @@
       "max_effort": "high"
     },
     "keabilgisayar_yazar": {
-      "pin": "claude_fable",
+      "pin": "agy_argon",
       "effort": "high",
       "max_effort": "high",
       "allow_tools": [
-        "claude"
+        "agy"
       ]
     },
     "keabilgisayar_seo_trend": {
-      "pin": "claude_fable",
+      "pin": "agy_argon",
       "effort": "high",
       "max_effort": "high",
       "allow_tools": [
-        "claude"
+        "agy"
       ]
     },
     "gezegenradyo_suzgec": {
-      "pin": "claude_haiku",
+      "pin": "agy_flash",
       "effort": "low",
       "max_effort": "low"
     },
@@ -86,17 +87,33 @@
       "pin": "agy_argon",
       "effort": "medium",
       "max_effort": "high"
+    },
+    "yonetici_gece": {
+      "pin": "agy_neon",
+      "effort": "low",
+      "max_effort": "medium"
+    },
+    "kayserimimar_yazar": {
+      "pin": "agy_neon",
+      "effort": "medium",
+      "max_effort": "high"
     }
   },
   "director": {
-    "enabled": true,
+    "enabled": false,
     "model": "opus",
     "effort": "medium",
     "timeout_s": 300,
     "skip_trivial": true,
-    "reuse_session": true
+    "reuse_session": true,
+    "executor": {
+      "route": "agy_neon",
+      "effort": "low"
+    }
   },
   "route_substitute": {
-    "claude_fable": "claude_opus"
-  }
+    "claude_fable": "claude_opus",
+    "agy_argon": "agy_neon"
+  },
+  "fast_mode": true
 }

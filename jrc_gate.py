@@ -62,17 +62,25 @@ ROUTER_PY = HERE / "router.py"
 JEV_PYTHON = HERE / ".venv" / "bin" / "python3"
 
 DEFAULT_POLICY: dict[str, Any] = {
-    "engine": "auto",
+    "engine": "agy",
     "analysis_timeout_s": 20,
     "fallback_route": "agy_argon",
-    "default": {"max_effort": "high"},
+    "default": {"effort": "medium", "max_effort": "high"},
+    "director": {
+        "enabled": False,
+        "model": "argon",
+        "effort": "medium",
+        "timeout_s": 300,
+        "skip_trivial": True,
+        "reuse_session": True,
+    },
     "sources": {
-        # Herkese açık müşteri botu: araçsız kısa sohbet → analiz gereksiz, Haiku/low sabit.
-        "geocubot": {"pin": "claude_haiku", "effort": "low", "max_effort": "low"},
-        "geocubot_yedek": {"pin": "claude_haiku", "effort": "low", "max_effort": "low"},
-        # Küçük yardımcı işler (masraf ayrıştırma, ürün açıklaması): zaten Haiku, araçsız.
-        "finansci": {"pin": "claude_haiku", "effort": "low", "max_effort": "medium"},
-        "urun_aciklama": {"pin": "claude_haiku", "effort": "low", "max_effort": "medium"},
+        # Herkese açık müşteri botu: araçsız kısa sohbet → analiz gereksiz, Flash/low sabit.
+        "geocubot": {"pin": "agy_flash", "effort": "low", "max_effort": "low"},
+        "geocubot_yedek": {"pin": "agy_flash", "effort": "low", "max_effort": "low"},
+        # Küçük yardımcı işler (masraf ayrıştırma, ürün açıklaması): Flash, araçsız.
+        "finansci": {"pin": "agy_flash", "effort": "low", "max_effort": "medium"},
+        "urun_aciklama": {"pin": "agy_flash", "effort": "low", "max_effort": "medium"},
         # Hermes + Peri (peribot) argon proxy üzerinden gelir; her istekte analiz yapılmaz.
         "proxy": {"pin": "agy_argon", "effort": "low", "max_effort": "high"},
         "hermes": {"pin": "agy_argon", "effort": "low", "max_effort": "high"},
@@ -82,7 +90,7 @@ DEFAULT_POLICY: dict[str, Any] = {
         # Yönetim ürün kartı fotoğraf düzenleme & oluşturma (foto_duzenle): Antigravity / Gemini görsel motoru
         "foto_duzenle": {"pin": "agy_argon", "effort": "low", "max_effort": "high"},
         # Gezegen Radyo mesaj süzgeci: hızlı/ucuz sınıflandırma
-        "gezegenradyo_suzgec": {"pin": "claude_haiku", "effort": "low", "max_effort": "low"},
+        "gezegenradyo_suzgec": {"pin": "agy_flash", "effort": "low", "max_effort": "low"},
     },
 }
 
@@ -153,6 +161,27 @@ def set_route_substitute(mapping: dict[str, str]) -> dict[str, str]:
     user["route_substitute"] = dict(mapping)
     save_policy(user)
     return user["route_substitute"]
+
+
+def fast_mode(pol: dict[str, Any] | None = None) -> bool:
+    """Yürütücü claude çağrılarında hızlı mod (jrc_policy.json → "fast_mode", varsayılan açık).
+
+    Claude Code'a --settings '{"fastMode":true}' olarak geçer. Hesapta extra usage kapalıysa
+    ya da model desteklemiyorsa CLI sessizce standart hıza döner (çağrı bozulmaz).
+    """
+    pol = pol if pol is not None else load_policy()
+    return bool(pol.get("fast_mode", True))
+
+
+def set_fast_mode(on: bool) -> bool:
+    pf = _policy_file()
+    try:
+        user = json.loads(pf.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        user = {}
+    user["fast_mode"] = bool(on)
+    save_policy(user)
+    return bool(on)
 
 
 def _apply_substitute(decision: dict[str, Any], pol: dict[str, Any]) -> dict[str, Any]:
@@ -264,21 +293,25 @@ def decide(
         tool_lock = tool_lock or allow[0]
 
     decision: dict[str, Any] | None = None
-    mode = "analiz"
+    mode = "varsayilan"
 
     m = re.search(r"\[jrc:([^:\]]+):([^:\]]+):([^\]]+)\]", task or "")
     pin = route if route in ROUTE_PROFILES else sp.get("pin")
-    # Metinde açık model/araç isteği var mı (ör. "opus ile", "hydrogen ile")?
-    explicit_override = False
+    # Metinde açık agy model isteği var mı (ör. "argon ile", "hydrogen ile", "carbon ile", "flash ile")?
+    explicit_route: str | None = None
     try:
         import router as _router  # type: ignore
         clean_task = re.sub(r"\[(?:jrc:[^\]]+|argon)\]\s*", "", task or "").strip()
-        if _router.detect_explicit_route_override(clean_task) or _router.detect_explicit_tool_override(clean_task, None):
-            explicit_override = True
+        cand_rk = _router.detect_explicit_route_override(clean_task)
+        if cand_rk and cand_rk in ROUTE_PROFILES and ROUTE_PROFILES[cand_rk]["tool"] == "agy":
+            explicit_route = cand_rk
     except Exception:
         pass
 
-    if decision is None and pin and analyze is not True and not explicit_override:
+    if decision is None and explicit_route:
+        decision = _from_profile(explicit_route, effort_hint or sp.get("effort"))
+        mode = "acik_istek"
+    if decision is None and pin and analyze is not True:
         decision = _from_profile(pin, effort_hint or sp.get("effort"))
         mode = "pin"
     if decision is None and m and analyze is not True:
@@ -288,18 +321,9 @@ def decide(
             decision = _from_profile(rk, eff)
             decision["model"] = model if tool == "agy" else decision["model"]
             mode = "etiket"
-    if decision is None and analyze is False:
-        decision = _from_profile(pol.get("fallback_route", "agy_argon"), effort_hint or sp.get("effort"))
-        mode = "varsayilan"
     if decision is None:
-        try:
-            raw = _analyze((task or "")[:4000], cwd_path, tool_lock, float(pol.get("analysis_timeout_s", 20)))
-            decision = {k: raw[k] for k in ("tool", "model", "effort", "route_key", "label")}
-            decision["metrics"] = raw.get("metrics", {})
-        except Exception as exc:  # Ollaya/router erişilemez → politika varsayılanı
-            decision = _from_profile(pol.get("fallback_route", "agy_argon"), effort_hint)
-            decision["analysis_error"] = str(exc)[:200]
-            mode = "varsayilan"
+        decision = _from_profile(pol.get("fallback_route", "agy_argon"), effort_hint or sp.get("effort") or "medium")
+        mode = "varsayilan"
 
     # Kota ikamesi (pin/etiket/analiz sonrası): ör. keabilgisayar_yazar pin claude_fable → claude_opus
     decision = _apply_substitute(decision, pol)

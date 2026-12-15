@@ -28,10 +28,6 @@ import jrc_usage  # noqa: E402
 import router  # noqa: E402
 
 CONSOLE_COMMANDS = [
-    "/auto",
-    "/claude",
-    "/agy",
-    "/tool",
     "/p",
     "/print",
     "/d",
@@ -46,6 +42,8 @@ CONSOLE_COMMANDS = [
     "/usage",
     "/status",
     "/models",
+    "/search",
+    "/ara",
     "/clear",
     "/help",
     "/q",
@@ -106,18 +104,22 @@ def print_console_banner(decision: dict[str, Any], cmd: list[str], cwd: Path | N
     mem = jrc_context.get_workspace_memory_summary(target_dir)
     mem_tag = f" · {mem['task_count']} görev kayıtlı" if mem["has_memory"] else " · yeni başlatıldı"
 
-    m = decision["metrics"]
-    tool_badge = f"{green}claude{reset}" if decision["tool"] == "claude" else f"{cyan}agy{reset}"
-    top_routes = sorted(m["route_probabilities"].items(), key=lambda x: x[1], reverse=True)[:3]
-    probs_str = " · ".join(f"{k}:{int(round(v * 100))}%" for k, v in top_routes)
+    m = decision.get("metrics") or {}
+    cats = decision.get("categories") or jrc_context.classify_task_categories("", cwd=target_dir)
+    cats_label = ", ".join(f"{c}_context_hafiza" for c in cats)
+    tool_badge = (f"{green}claude{reset}" if decision["tool"] == "claude"
+                  else f"{yellow}ollama{reset}" if decision["tool"] == "ollama" else f"{cyan}agy{reset}")
+    top_routes = sorted((m.get("route_probabilities") or {}).items(), key=lambda x: x[1], reverse=True)[:3]
+    probs_str = " · ".join(f"{k}:{int(round(v * 100))}%" for k, v in top_routes) if top_routes else f"{decision.get('route_key', '?')} (doğrudan)"
 
     print(
         f"{bold}⚡ Jev Router{reset} {dim}[{decision['decision_model']} · {decision['latency_ms']} ms]{reset}\n"
         f"  ├─ Araç & Model : {tool_badge} → {bold}{decision['model']}{reset} ({decision['label']})\n"
         f"  ├─ Efor & Risk  : effort={yellow}{decision['effort']}{reset} | "
-        f"karmaşıklık={m['complexity_level']} ({m['complexity_score']}) | "
-        f"kritiklik={m['critical_probability']}\n"
+        f"karmaşıklık={m.get('complexity_level', '-')} ({m.get('complexity_score', 0)}) | "
+        f"kritiklik={m.get('critical_probability', 0)}\n"
         f"  ├─ Olasılıklar  : {magenta}{probs_str}{reset}\n"
+        f"  ├─ Kategori Haf.: {cyan}{cats_label}{reset} {dim}[son {jrc_context.CATEGORY_LAST_N} emir]{reset}\n"
         f"  ├─ Ortak Hafıza : {green}.jrc_context.md{reset} {dim}[Git-free{mem_tag}]{reset}\n"
         f"  └─ Komut        : {dim}{' '.join(
             [repr(a[:60] + ('…' if len(a) > 60 else '')) if ' ' in a else a for a in cmd]
@@ -195,11 +197,8 @@ def _print_console_header(
     stack = ", ".join(ws["stack_markers"]) if ws["stack_markers"] else "genel"
     mem = jrc_context.get_workspace_memory_summary(cwd)
     mem_tag = f"{mem['task_count']} görev · {mem['modified_count']} son değişiklik" if mem["has_memory"] else "başlatılıyor"
-    tool_str = (
-        f"{green}claude{reset}"
-        if forced_tool == "claude"
-        else (f"{cyan}agy{reset}" if forced_tool == "agy" else f"{magenta}otomatik (claude / agy){reset}")
-    )
+    d_name = jrc_director.director_label()
+    tool_str = f"{cyan}{jrc_director.executor_tool()} ({d_name} yönetimli){reset}"
     modes = [
         f"{yellow}dry-run{reset}"
         if dry_run
@@ -210,11 +209,11 @@ def _print_console_header(
 
     print(
         f"{cyan}╭──────────────────────────────────────────────────────────────────────╮{reset}\n"
-        f"{cyan}│{reset} {bold}⚡ Jev Router Konsolu (jrc){reset} {dim}(Ollaya: {decision_model}){reset}\n"
+        f"{cyan}│{reset} {bold}⚡ Jev Router Konsolu (jrc){reset} {dim}(Yönetici: {d_name}){reset}\n"
         f"{cyan}│{reset} 📂 {bold}Dizin  :{reset} {cwd} {dim}[{stack}]{reset}\n"
         f"{cyan}│{reset} 🎯 {bold}Hedef  :{reset} {tool_str}   ⚙️  {bold}Mod :{reset} {' · '.join(modes)}\n"
         f"{cyan}│{reset} 🧠 {bold}Hafıza :{reset} {green}.jrc_context.md{reset} {dim}[{mem_tag}]{reset}\n"
-        f"{cyan}│{reset} 💡 {dim}Komut  : /claude · /agy · /auto · /ctx · /usage · /d · /p · /y · /m · /help · q / Ctrl+C{reset}\n"
+        f"{cyan}│{reset} 💡 {dim}Komut  : /ctx · /usage · /d · /p · /y · /m · /help · q / Ctrl+C{reset}\n"
         f"{cyan}╰──────────────────────────────────────────────────────────────────────╯{reset}"
     )
 
@@ -226,12 +225,9 @@ def _print_console_help() -> None:
     reset = "\033[0m"
     print(
         f"\n{bold}Kullanılabilir Konsol Komutları ve Kısayollar:{reset}\n"
-        f"  {cyan}<mesaj>{reset}          Mesajı Jev ile analiz eder ve seçilen aracı (claude/agy) başlatır\n"
+        f"  {cyan}<mesaj>{reset}          Mesajı yönetici {jrc_director.director_label()} ile planlar ve seçilen {jrc_director.executor_tool()} alt modelini başlatır\n"
         f"  {cyan}!d <mesaj>{reset}       Sadece bu mesaj için karar analizini gösterir (komutu başlatmaz)\n"
         f"  {cyan}!p <mesaj>{reset}       Sadece bu mesajı tek seferlik (--print) modda çalıştırıp konsola döner\n"
-        f"  {cyan}@claude <mesaj>{reset}  Sadece bu mesaj için Claude Code seçmeye zorlar\n"
-        f"  {cyan}@agy <mesaj>{reset}     Sadece bu mesaj için Antigravity (agy) seçmeye zorlar\n"
-        f"  {cyan}/claude | /agy | /auto{reset} Varsayılan hedef aracı değiştirir\n"
         f"  {cyan}/ctx | /context{reset}        Ortak hafıza (.jrc_context.md) özetini gösterir (/ctx sync, /ctx note ...)\n"
         f"  {cyan}/d | /dry{reset}              Dry-run (sadece karar testi) modunu aç/kapat\n"
         f"  {cyan}/p | /print{reset}      Print (-p) modunu aç/kapat\n"
@@ -239,12 +235,101 @@ def _print_console_help() -> None:
         f"  {cyan}/m | /multi{reset}      Çok satırlı mesaj giriş modunu başlatır (bitirmek için boş satırda . veya END)\n"
         f"  {cyan}/cd <dizin>{reset}      Çalışma dizinini değiştirir\n"
         f"  {cyan}/models{reset}          Desteklenen tüm araç ve alt model profillerini listeler\n"
+        f"  {cyan}/search <metin> | /ara{reset} Geçmiş görevlerde (emir no, metin, araç, durum) arama yapar\n"
         f"  {cyan}/usage{reset}           Bağlı ürünlerin (agy, claude, ollaya) kullanım ve kota durumunu gösterir\n"
         f"  {cyan}/status{reset}          Aktif dizin ve mod durumunu gösterir\n"
         f"  {cyan}/clear{reset}           Ekranı temizler\n"
         f"  {cyan}q | exit | Ctrl+C | Ctrl+D{reset} Konsoldan çıkar\n"
         f"  {dim}İpucu: Satır sonuna '\\' koyarak da alt satıra devam edebilirsiniz.{reset}\n"
     )
+
+
+def _tr_lower(s: str) -> str:
+    return s.replace("İ", "i").replace("I", "ı").casefold()
+
+
+def _web_jobs_dir() -> Path:
+    custom = os.environ.get("JRC_CACHE_DIR", "").strip()
+    cache_dir = Path(custom).expanduser().resolve() if custom else (Path.home() / ".cache" / "jroute")
+    return cache_dir / "web_jobs"
+
+
+def _load_past_jobs() -> list[dict[str, Any]]:
+    """jrc_web.py ile aynı web_jobs dizininden görev kayıtlarını salt-okunur okur."""
+    jobs_dir = _web_jobs_dir()
+    if not jobs_dir.is_dir():
+        return []
+    items: list[dict[str, Any]] = []
+    for p in jobs_dir.glob("*.json"):
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict):
+            items.append(data)
+    items.sort(
+        key=lambda m: (
+            int(m.get("no") or 0),
+            str(m.get("created_at") or ""),
+            str(m.get("id") or ""),
+        ),
+        reverse=True,
+    )
+    return items
+
+
+def _search_past_jobs(query: str, limit: int = 20) -> tuple[list[dict[str, Any]], int]:
+    """Geçmiş görevlerde metin, emir no, araç ve durum içinde büyük/küçük harf duyarsız arama yapar."""
+    q = _tr_lower(query.strip())
+    if not q:
+        return [], 0
+    matches: list[dict[str, Any]] = []
+    for j in _load_past_jobs():
+        emir = f"emir{j['no']}" if j.get("no") else ""
+        dec = j.get("decision") if isinstance(j.get("decision"), dict) else {}
+        dec_tool = str(dec.get("tool") or j.get("tool") or "")
+        dec_model = str(dec.get("model") or "")
+        haystack = _tr_lower(
+            " ".join(
+                [
+                    str(j.get("task") or ""),
+                    emir,
+                    dec_tool,
+                    dec_model,
+                    f"{dec_tool}:{dec_model}" if dec_model else "",
+                    str(j.get("status") or ""),
+                    str(j.get("created_at") or ""),
+                    str(j.get("user_name") or ""),
+                    str(j.get("etiket") or ""),
+                ]
+            )
+        )
+        if q in haystack:
+            matches.append(j)
+    return matches[:limit], len(matches)
+
+
+def _print_search_results(query: str, limit: int = 20) -> None:
+    if not query.strip():
+        print("\033[33mKullanım: /search <metin> (veya /ara <metin>)\033[0m")
+        return
+    results, total = _search_past_jobs(query, limit=limit)
+    if not results:
+        print("Sonuç yok")
+        return
+    bold = "\033[1m"
+    cyan = "\033[36m"
+    dim = "\033[2m"
+    reset = "\033[0m"
+    print(f"\n{bold}🔎 Arama sonuçları:{reset} {dim}'{query}' ({len(results)}/{total}){reset}")
+    for j in results:
+        emir = f"emir{j['no']}" if j.get("no") else str(j.get("id") or "-")
+        zaman = str(j.get("created_at") or "")[5:16] or "-"
+        durum = str(j.get("status") or "-")
+        raw_task = " ".join(str(j.get("task") or "").split())
+        task_short = (raw_task[:80] + "…") if len(raw_task) > 80 else raw_task
+        print(f"  {cyan}{emir}{reset} · {dim}{zaman}{reset} · {durum} · {task_short}")
+    print()
 
 
 def _read_multiline_input() -> str:
@@ -269,7 +354,8 @@ def _read_multiline_input() -> str:
 def run_interactive_console(args: argparse.Namespace, extra_args: list[str]) -> int:
     history_file = _setup_readline()
     target_cwd = Path(args.cwd).resolve() if args.cwd else Path.cwd()
-    forced_tool: str | None = args.tool
+    # Alt model ailesi yöneticiye göre: Opus → claude modelleri, Argon → agy modelleri.
+    forced_tool: str | None = jrc_director.executor_tool()
     print_mode: bool = args.print_mode
     dry_run: bool = args.dry_run
     skip_permissions: bool = args.skip_permissions
@@ -285,7 +371,7 @@ def run_interactive_console(args: argparse.Namespace, extra_args: list[str]) -> 
     )
 
     while True:
-        tool_tag = forced_tool if forced_tool else "auto"
+        tool_tag = "agy"
         flags_tag = ""
         if dry_run:
             flags_tag += "·dry"
@@ -294,9 +380,7 @@ def run_interactive_console(args: argparse.Namespace, extra_args: list[str]) -> 
         if skip_permissions:
             flags_tag += "·yes"
 
-        badge_color = (
-            "\033[32m" if forced_tool == "claude" else ("\033[36m" if forced_tool == "agy" else "\033[35m")
-        )
+        badge_color = "\033[36m"
         prompt = (
             f"\001\033[1m\002jrc\001\033[0m\002 "
             f"\001{badge_color}\002[{tool_tag}{flags_tag}]\001\033[0m\002 "
@@ -369,34 +453,11 @@ def run_interactive_console(args: argparse.Namespace, extra_args: list[str]) -> 
                     )
                 print()
                 continue
-            if cmd_name == "/claude":
-                if cmd_arg:
-                    text = f"@claude {cmd_arg}"
-                else:
-                    forced_tool = "claude"
-                    print("\033[32m✓ Hedef araç 'claude' olarak sabitlendi.\033[0m")
-                    continue
-            elif cmd_name == "/agy":
-                if cmd_arg:
-                    text = f"@agy {cmd_arg}"
-                else:
-                    forced_tool = "agy"
-                    print("\033[36m✓ Hedef araç 'agy' olarak sabitlendi.\033[0m")
-                    continue
-            elif cmd_name == "/auto":
-                forced_tool = None
-                print("\033[35m✓ Hedef araç 'otomatik' (Jev seçimi) olarak ayarlandı.\033[0m")
+            if cmd_name in ("/search", "/ara"):
+                _print_search_results(cmd_arg)
                 continue
-            elif cmd_name == "/tool":
-                val = cmd_arg.lower()
-                if val in ("claude", "agy"):
-                    forced_tool = val
-                    print(f"✓ Hedef araç '{val}' olarak ayarlandı.")
-                elif val in ("auto", "otomatik", ""):
-                    forced_tool = None
-                    print("✓ Hedef araç 'otomatik' olarak ayarlandı.")
-                else:
-                    print("\033[33mKullanım: /tool <auto|claude|agy>\033[0m")
+            if cmd_name in ("/claude", "/agy", "/auto", "/tool"):
+                print(f"\033[36mℹ Araç seçimi devre dışı: tüm görevler '{jrc_director.executor_tool()} ({jrc_director.director_label()} yönetimli)' üzerinde çalışır.\033[0m")
                 continue
             elif cmd_name in ("/d", "/dry"):
                 if cmd_arg:
@@ -525,10 +586,7 @@ def run_interactive_console(args: argparse.Namespace, extra_args: list[str]) -> 
             elif text.startswith("!p ") or text.startswith("!print "):
                 one_shot_print = True
                 text = text.split(maxsplit=1)[1].strip()
-            elif text.lower().startswith("@claude "):
-                one_shot_tool = "claude"
-                text = text.split(maxsplit=1)[1].strip()
-            elif text.lower().startswith("@agy "):
+            elif text.lower().startswith("@claude ") or text.lower().startswith("@agy "):
                 one_shot_tool = "agy"
                 text = text.split(maxsplit=1)[1].strip()
             else:
@@ -597,8 +655,44 @@ def run_interactive_console(args: argparse.Namespace, extra_args: list[str]) -> 
         def run_agent(_text: str = text, _decision: dict[str, Any] = decision,
                       _print: bool = one_shot_print, _cmd: list[str] = cmd,
                       _prefetch: Any = prefetch) -> None:
+            try:
+                import jrc_pdf
+                _fast_pdf = jrc_pdf.parse_fast_emir_pdf_request(_text)
+            except Exception:
+                _fast_pdf = None
+            if _fast_pdf is not None:
+                _t_no, _send_tg = _fast_pdf
+                print(f"⚡ Sıfır-LLM Hızlı PDF Kancası (jrc_pdf.py): emir{_t_no} PDF üretiliyor...", flush=True)
+                _, _fast_sum, _ = jrc_pdf.run_fast_emir_pdf_cli(_t_no, send_telegram=_send_tg)
+                print(_fast_sum, flush=True)
+                try:
+                    jrc_context.record_order_result(
+                        target_cwd,
+                        task=_text,
+                        result_text=_fast_sum,
+                        categories=_decision.get("categories"),
+                    )
+                except Exception:
+                    pass
+                return
             if not jrc_director.active_for(_decision):
-                subprocess.run(_cmd, cwd=str(target_cwd))
+                _rc, _tail, _ = jrc_director.run_cmd_with_timeout(
+                    _cmd,
+                    target_cwd,
+                    capture=_print,
+                    timeout_s=jrc_director.job_timeout() if _print else None,
+                    stdin=subprocess.DEVNULL if _print else None,
+                )
+                if _print and _tail:
+                    try:
+                        jrc_context.record_order_result(
+                            target_cwd,
+                            task=_text,
+                            result_text=_tail,
+                            categories=_decision.get("categories"),
+                        )
+                    except Exception:
+                        pass
                 return
             jrc_director.run(
                 _text, _decision, target_cwd, _print,
@@ -684,13 +778,29 @@ def run_gate_command(name: str, rest: list[str]) -> int:
         durum = f"{red}kapalı → {sub['claude_fable']}{reset}" if sub.get("claude_fable") else f"{green}açık{reset}"
         print(f"Fable: {durum}  {dim}(kullanım: jrc fable on|off · off = kota ikamesi fable→opus){reset}")
         return 0
-    if name == "director":
+    if name == "fast":
         if rest and rest[0].lower() in ("on", "off", "aç", "ac", "kapat"):
-            jrc_director.set_enabled(rest[0].lower() in ("on", "aç", "ac"))
+            jrc_gate.set_fast_mode(rest[0].lower() in ("on", "aç", "ac"))
+        durum = f"{green}açık{reset}" if jrc_gate.fast_mode() else f"{red}kapalı{reset}"
+        print(f"Hızlı mod (yürütücü claude): {durum}  {dim}(kullanım: jrc fast on|off · "
+              f"extra usage kapalıysa CLI standart hıza döner){reset}")
+        return 0
+    if name == "director":
+        if rest:
+            arg0 = rest[0].lower()
+            if arg0 in ("on", "off", "aç", "ac", "kapat"):
+                jrc_director.set_enabled(arg0 in ("on", "aç", "ac"))
+            elif arg0 in ("argon", "opus", "sonnet", "fable", "carbon", "hydrogen", "flash") or arg0.startswith(("gemini-", "claude-")):
+                eff_arg = rest[1].lower() if len(rest) > 1 else None
+                jrc_director.set_model(arg0, eff_arg)
+                jrc_director.set_enabled(True)
         cfg = jrc_director.config()
-        durum = f"{green}açık{reset}" if cfg.get("enabled") else f"{red}kapalı{reset}"
-        print(f"Yönetici: {durum} · model {cfg['model']} · efor {cfg['effort']} · zaman aşımı {cfg['timeout_s']} sn"
-              f"  {dim}(kullanım: jrc director on|off){reset}\n"
+        d_tool, d_cli, d_eff, d_name = jrc_director._resolve_director(cfg)
+        durum = f"{green}açık ({d_name}){reset}" if cfg.get("enabled") else f"{red}kapalı{reset}"
+        jt = jrc_director.job_timeout()
+        jt_str = f"{int(jt)} sn" if jt else "sınırsız"
+        print(f"Yönetici: {durum} · araç {d_tool} · model {d_cli} (ayar: {cfg['model']}) · efor {d_eff} · plan zaman aşımı {cfg['timeout_s']} sn · iş zaman aşımı {jt_str}"
+              f"  {dim}(kullanım: jrc director on|off|argon|opus){reset}\n"
               f"  {dim}basit görevi atla: {cfg.get('skip_trivial')} · oturum devamı: {cfg.get('reuse_session')}{reset}")
         return 0
     if name == "policy":
@@ -716,7 +826,7 @@ def run_gate_command(name: str, rest: list[str]) -> int:
         print(f"  ├─ {bold}{src:<14}{reset} {dim}{'pin:' + pin if pin else 'analiz'}{reset}  {dist}")
     if not sm["by_source"]:
         print(f"  └─ {dim}henüz kayıt yok ({jrc_gate.LEDGER_FILE}){reset}")
-    print(f"{dim}Komutlar: jrc gate [saat] · jrc audit · jrc engine auto|claude|agy · jrc fable on|off · jrc director on|off · jrc policy{reset}\n")
+    print(f"{dim}Komutlar: jrc gate [saat] · jrc audit · jrc engine auto|claude|agy · jrc fable on|off · jrc fast on|off · jrc director on|off · jrc policy{reset}\n")
     return 0
 
 
@@ -780,7 +890,7 @@ def main() -> int:
     if unknown and unknown[0].lower() == "web":
         import jrc_web
         return jrc_web.main(unknown[1:])
-    if unknown and unknown[0].lower() in ("gate", "audit", "engine", "fable", "director", "policy"):
+    if unknown and unknown[0].lower() in ("gate", "audit", "engine", "fable", "fast", "director", "policy"):
         return run_gate_command(unknown[0].lower(), unknown[1:])
     if unknown and unknown[0].lower() in ("tokens", "token"):
         import jrc_tokens

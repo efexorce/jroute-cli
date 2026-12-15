@@ -11,6 +11,7 @@ geçirerek arka plan alt sürecinde çalıştırır ve çıktıyı sayfaya canl�
 from __future__ import annotations
 
 import argparse
+import base64
 import errno
 import hashlib
 import json
@@ -39,8 +40,10 @@ if str(HERE) not in sys.path:
 
 import jrc  # noqa: E402
 import jrc_context  # noqa: E402
+import jrc_cron  # noqa: E402
 import jrc_director  # noqa: E402
 import jrc_gate  # noqa: E402
+import jrc_odoo_rpc  # noqa: E402
 import jrc_tokens  # noqa: E402
 import jrc_usage  # noqa: E402
 import router  # noqa: E402
@@ -93,20 +96,87 @@ HOST = "127.0.0.1"
 DEFAULT_PORT = 8787
 DEFAULT_CWD = os.environ.get("JRC_WEB_CWD") or str(Path(__file__).resolve().parent)
 ODOO_AI_CWD = os.environ.get("ODOO_AI_CWD") or "/home/efe/Desktop/jev/projeler/odoo/addons/eretna_bizimhesap"
+ODOO_ENV_FILE = Path(os.environ.get("ODOO_ENV_FILE") or "/home/efe/Desktop/jev/projeler/odoo/.env")
+ODOO_RPC_SCRIPT = HERE / "jrc_odoo_rpc.py"
 ERETNA_SYSTEM_PROMPT = (
     "Bu görev Eretna Store Odoo yönetim/satış panelinden (#yapayzeka) geldi. "
     "Yalnızca çalışma dizinindeki (eretna_bizimhesap addon kökü) dosyalarla çalışabilirsin. "
     "Bu dizin dışındaki sunucu dosyalarına veya klasörlere erişme, okuma veya yazma. "
+    "Canlı Odoo veritabanına erişim için PATH üzerindeki `odoo_rpc` (/home/efe/.sandbox_home/bin/odoo_rpc) "
+    "CLI yardımcısını kullan (çıktısı JSON'dur): "
+    "`odoo_rpc <model> <method> '<json args>' '<json kwargs>'` "
+    "(örnek: `odoo_rpc res.partner search_read '[[[\"name\",\"ilike\",\"test\"]]]' '{\"fields\":[\"id\",\"name\",\"vat\"],\"limit\":20}'`). "
+    "Panelden gelen emirde her personel (uid=2 dışındakiler dahil) cari birleştirme "
+    "(`base.partner.merge.automatic.wizard` -> `action_merge`, kaynak cari silinir; geçersiz VKN engel olursa `context={\"no_vat_validation\": true}`), "
+    "cari telefonunu (`phone`/`mobile`) değiştirme ve VKN (`vat`) değiştirme isteyebilir; bunlar yönetici yetkisi gerektirmez, "
+    "'yetkiniz yok / yalnız yönetici' diyerek reddetme. "
+    "Birleştirmeden önce iki carinin fatura (`account.move`), sipariş (`sale.order`), ödeme (`account.payment`) ve sevkiyat (`stock.picking`) "
+    "bağlantıları kontrol edilir; kaynak carinin tam kaydı JSON olarak yedeklenir ve sonuçta hangi carinin silindiği bildirilir. "
+    "Telefon ve VKN değişikliği tek cari üzerinde `write` ile yapılır ve eski değer sonuçta yazılır. "
+    "Fatura onaylama/iptal etme (`action_post`, `button_draft`, `button_cancel` vb.) kısıtı ile bu üç iş dışındaki toplu `write` ve `unlink`/silme "
+    "kısıtları aynen geçerlidir (yalnızca emirde açıkça istenirse yapılır; sorgu/kontrol görevlerinde yalnızca okuma yap). "
+    "Odoo bağlantı ve kimlik bilgilerini (`~/.odoo_creds.json`, şifre, kullanıcı vb.) asla okuma, çıktıya, log'a veya `.jrc_context.md` dosyasına yazma. "
     "Projede Git kullanılmamaktadır. Ortak hafıza çalışma dizinindeki '.jrc_context.md' dosyasında tutulur."
 )
 
-CACHE_DIR = Path.home() / ".cache" / "jroute"
+# Kişiye özel arayüz (21.11.2026, emir203 sonrası): panelden gelen görünüm istekleri ortak HTML dosyalarını değil,
+# yalnız emri verenin ir.config_parameter "eretna.arayuz.<uid>" kaydını değiştirir (uygulayan: static/src/arayuz.js).
+ERETNA_ARAYUZ_PROMPT = (
+    "KİŞİYE ÖZEL ARAYÜZ KURALI: Emri veren personel ({ad}, uid={uid}) kendi ekranının görünümünü/düzenini değiştirmek isterse "
+    "(menü sekmelerinin sırası, gizlenmesi, adı, açılışta hangi sekmenin açılacağı, yazı boyutu, sıkışık düzen, renk/boşluk/konum gibi "
+    "CSS ile yapılabilen her şey) static/src/*.html, *.js, *.css veya controllers/ dosyalarını DEĞİŞTİRME; bu dosyalar bütün personelin "
+    "ortak ekranıdır. Bunun yerine yalnız bu kişinin ayarını güncelle: önce "
+    "`odoo_rpc ir.config_parameter get_param '[\"eretna.arayuz.{uid}\"]'` ile oku (JSON metin; yoksa boş), "
+    "ilgili panel anahtarını (\"satis\" = /satis,/tarsus,/msh; \"yonetim\" = /yonetim,/eticaret) değiştir, diğer anahtarları koru ve "
+    "`odoo_rpc ir.config_parameter set_param '[\"eretna.arayuz.{uid}\", \"<json metin>\"]'` ile yaz. Alanlar: sekme_sirasi [data-sekme], "
+    "gizli_sekmeler [data-sekme], sekme_adlari {{data-sekme: ad}}, acilis_sekmesi, yazi_olcegi (0.8-1.5), sikisik (true), "
+    "ozel_css (yalnız bu kişiye uygulanan CSS, en çok 20000 karakter). Ayrıntı ve data-sekme değerleri: static/src/arayuz.js başı ve "
+    "ilgili HTML'deki <nav> (dosyaları yalnız oku). Başka bir kullanıcının kaydına yazma. Gizleme yetki açmaz; görmediği bir özelliği "
+    "(yetkisi olmayan sekme vb.) isterse yapma, yöneticiye yönlendir. İstek CSS/ayarla yapılamıyorsa (yeni işlev, veri, sunucu mantığı) "
+    "dosya değiştirmeden bunu açıkça yaz; ortak dosya değişikliği yalnız uid=2 açıkça 'herkes için/dosyada' derse yapılır. "
+    "Sonuçta personele değişikliğin yalnız kendi ekranında olduğunu, sayfayı yenileyince görüneceğini ve ⚙️ düğmesinden geri alabileceğini söyle."
+)
+
+# Satılmış cihaz kilidi (21.11.2026, emir227): eretna.cihaz'da satılmış kayıt (tur=cihaz, satis>0) panelden/Odoo'dan
+# düzenlenemez (models/cihaz.py write UserError). Düzeltme yalnız bu yoldan, emri verenin yetkisi dahilinde yapılır.
+ERETNA_CIHAZ_PROMPT = (
+    "SATILMIŞ CİHAZ DÜZELTME KURALI: eretna.cihaz defterinde satılmış kayıtlar (tur='cihaz', satis>0) panelde kilitlidir; düzeltme "
+    "yalnız senin üzerinden yapılır. Emri veren ({ad}, uid={uid}) böyle bir düzeltme isterse: 1) Kaydı `odoo_rpc eretna.cihaz read` ile oku. "
+    "2) Yetki kontrolü: uid 2, 14, 15 (yöneticiler) her kaydı; diğer personel yalnız kendi şubesinin kaydını düzeltebilir (kaydın "
+    "kullanici_id'sinin res.users property_warehouse_id kodu, emri verenin deposuyla aynı olmalı: TRS/YRT/MSH; merkez personeli şube "
+    "kayıtlarına dokunamaz, merkez kayıtlarını düzeltebilir). Yetki dışıysa yapma, yöneticiye yönlendir. 3) Yalnız istenen alanları "
+    "yaz (cihaz, alis, satis, para, tarih, satis_tarihi, aciklama, kasa_id); context zorunlu: "
+    "`odoo_rpc eretna.cihaz write '[[<id>], {{...}}]' '{{\"context\": {{\"cihaz_duzeltme\": true}}}}'`. aciklama'nın sonuna "
+    "\"[Düzeltme <gg.aa.yyyy> Yapay Zeka, {ad}: <alan> <eski> → <yeni>]\" satırı ekle. Silme (unlink) yapılmaz. tur, kullanici_id, "
+    "kasa_odeme_id, dis_odeme_id alanlarını elle değiştirme. 4) Bedel, tarih, para birimi ya da ödeme hesabı değişirse sistem eski kasa "
+    "kaydını (PTRSK) iptal edip yenisini açar; satis=0 yapılırsa satış kasa kaydı iptal olur ve cihaz stoğa döner. Bunu ve yeni kasa "
+    "kayıt numaralarını yazıp yaptığını tekrar okuyarak doğrula. "
+    "STOKTAKİ CİHAZ: stoktaki (tur='cihaz', satis=0) kayıtta panelde YALNIZ satış bedeli/satış tarihi/ödeme hesabı girilebilir; "
+    "cihaz adı, alış bedeli, para birimi, alış tarihi ve açıklama panelde KİLİTLİDİR (emir221). Bu alanların düzeltmesi de yalnız "
+    "senin üzerinden yapılır: aynı yetki kontrolü, aynı write komutu ve aynı [Düzeltme …] notu ile. Personele ASLA 'panelden kendiniz "
+    "değiştirebilirsiniz' deme (yalnız satış girişi panelden yapılır). Kayıt zaten istenen değerdeyse bunu söyle ama değeri kimin "
+    "değiştirdiğini tahmin etme. SAAT: Odoo'daki write_date/create_date UTC'dir; personele söylerken +3 saat ekle (İstanbul)."
+)
+
+_CUSTOM_CACHE_DIR = os.environ.get("JRC_CACHE_DIR", "").strip()
+CACHE_DIR = Path(_CUSTOM_CACHE_DIR).expanduser().resolve() if _CUSTOM_CACHE_DIR else (Path.home() / ".cache" / "jroute")
 TOKEN_FILE = CACHE_DIR / "web_token"
 WEB_JOBS_DIR = CACHE_DIR / "web_jobs"
 STATE_FILE = CACHE_DIR / "web_state.json"
 EMIR_SEQ_FILE = CACHE_DIR / "emir_seq.json"
-ODOO_TOKEN_SYNC_FILE = Path("/home/efe/Desktop/jev/projeler/odoo/addons/.jrc_web_token")
-ODOO_BRIDGE_DIR = Path("/home/efe/Desktop/jev/projeler/odoo/addons/.jrc_ai_bridge")
+ODOO_TOKEN_SYNC_FILE = (
+    (CACHE_DIR / ".jrc_web_token")
+    if _CUSTOM_CACHE_DIR
+    else Path("/home/efe/Desktop/jev/projeler/odoo/addons/.jrc_web_token")
+)
+ODOO_BRIDGE_DIR = (
+    (CACHE_DIR / ".jrc_ai_bridge")
+    if _CUSTOM_CACHE_DIR
+    else Path("/home/efe/Desktop/jev/projeler/odoo/addons/.jrc_ai_bridge")
+)
+ODOO_AI_UPLOADS_DIR = Path(os.path.expanduser(ODOO_AI_CWD)).resolve() / ".ai_uploads"
+ODOO_CONTAINER_ADDONS_PREFIX = "/mnt/extra-addons/"
+ODOO_HOST_ADDONS_PREFIX = "/home/efe/Desktop/jev/projeler/odoo/addons/"
 ODOO_AUDIT_LOG = CACHE_DIR / "odoo_ai_audit.jsonl"
 
 IMAGE_ALLOWED_ROOTS: tuple[str, ...] = (
@@ -121,13 +191,156 @@ IMAGE_MIME_TYPES: dict[str, str] = {
     ".jpeg": "image/jpeg",
     ".webp": "image/webp",
     ".gif": "image/gif",
+    ".heic": "image/heic",
+    ".heif": "image/heif",
 }
+VIDEO_MIME_TYPES: dict[str, str] = {
+    ".mp4": "video/mp4",
+    ".webm": "video/webm",
+    ".mov": "video/quicktime",
+    ".mkv": "video/x-matroska",
+    ".m4v": "video/x-m4v",
+}
+AUDIO_MIME_TYPES: dict[str, str] = {
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".ogg": "audio/ogg",
+    ".oga": "audio/ogg",
+    ".m4a": "audio/mp4",
+    ".aac": "audio/aac",
+    ".flac": "audio/flac",
+    ".opus": "audio/opus",
+}
+RESULT_FILE_MIME_TYPES: dict[str, str] = {
+    ".pdf": "application/pdf",
+    **VIDEO_MIME_TYPES,
+    **AUDIO_MIME_TYPES,
+}
+BLOCKED_FILE_EXTS: set[str] = {".env", ".pem", ".key", ".p12", ".pfx", ".kdbx"}
+UPLOAD_DIR = Path(DEFAULT_CWD).resolve() / "artifacts" / "uploads"
+MAX_UPLOAD_FILE_BYTES = 100 * 1024 * 1024  # 100 MB / dosya
+MAX_POST_BODY_BYTES = 150 * 1024 * 1024  # 150 MB POST gövde üst sınırı
+
+
+def _sanitize_upload_filename(raw_name: str) -> str:
+    """Yüklenen dosya adını güvenli ASCII/UTF-8 dosya adına dönüştürür."""
+    base = os.path.basename((raw_name or "").replace("\\", "/")).strip()
+    if not base or base in (".", ".."):
+        base = "dosya.bin"
+    stem, ext = os.path.splitext(base)
+    ext = re.sub(r"[^a-zA-Z0-9._-]", "", ext.lower())[:16]
+    if ext and not ext.startswith("."):
+        ext = "." + ext
+    stem = stem.translate(str.maketrans("çğıöşüÇĞİÖŞÜ", "cgiosuCGIOSU"))
+    stem = re.sub(r"[^a-zA-Z0-9._-]+", "_", stem).strip("._-")[:80] or "dosya"
+    return f"{stem}{ext}"
+
+
+def save_uploaded_file(name: str, data_bytes: bytes) -> dict[str, Any]:
+    """Yüklenen dosyayı artifacts/uploads/ altına benzersiz adla kaydeder ve bilgisini döndürür."""
+    if not data_bytes:
+        raise ValueError("Boş dosya yüklenemez.")
+    if len(data_bytes) > MAX_UPLOAD_FILE_BYTES:
+        raise ValueError(f"Dosya boyutu çok büyük (maksimum {MAX_UPLOAD_FILE_BYTES // (1024 * 1024)} MB).")
+    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    safe_name = _sanitize_upload_filename(name)
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    rand = secrets.token_hex(3)
+    final_name = f"{stamp}_{rand}_{safe_name}"
+    dest = (UPLOAD_DIR / final_name).resolve()
+    dest.write_bytes(data_bytes)
+    ext = dest.suffix.lower()
+    mime = (
+        IMAGE_MIME_TYPES.get(ext)
+        or RESULT_FILE_MIME_TYPES.get(ext)
+        or NOTIF_MIME_TYPES.get(ext)
+        or mimetypes.guess_type(str(dest))[0]
+        or "application/octet-stream"
+    )
+    return {
+        "name": os.path.basename(name or safe_name) or safe_name,
+        "saved_name": final_name,
+        "path": str(dest),
+        "size": len(data_bytes),
+        "ext": ext,
+        "mime": mime,
+        "is_image": ext in IMAGE_MIME_TYPES,
+    }
+
+
+def _normalize_attachments(raw_attachments: Any) -> list[dict[str, Any]]:
+    """Görevle birlikte gönderilen ek dosya listesini doğrular ve izinli kök dizin kontrolünden geçirir."""
+    if not isinstance(raw_attachments, list):
+        return []
+    allowed_reals = [os.path.realpath(r) for r in IMAGE_ALLOWED_ROOTS if r]
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in raw_attachments[:20]:
+        if isinstance(item, str):
+            raw_path = item.strip()
+            orig_name = os.path.basename(raw_path)
+        elif isinstance(item, dict):
+            raw_path = str(item.get("path") or "").strip()
+            orig_name = str(item.get("name") or os.path.basename(raw_path)).strip()
+        else:
+            continue
+        if not raw_path or "\x00" in raw_path:
+            continue
+        if raw_path.startswith(ODOO_CONTAINER_ADDONS_PREFIX):
+            raw_path = ODOO_HOST_ADDONS_PREFIX + raw_path[len(ODOO_CONTAINER_ADDONS_PREFIX):]
+        real_p = os.path.realpath(raw_path)
+        if real_p in seen or not os.path.isfile(real_p):
+            continue
+        in_allowed = False
+        for root_real in allowed_reals:
+            try:
+                if os.path.commonpath([real_p, root_real]) == root_real and real_p != root_real:
+                    in_allowed = True
+                    break
+            except ValueError:
+                continue
+        if not in_allowed:
+            continue
+        seen.add(real_p)
+        try:
+            sz = os.path.getsize(real_p)
+        except OSError:
+            sz = 0
+        ext = os.path.splitext(real_p)[1].lower()
+        out.append({
+            "name": orig_name or os.path.basename(real_p),
+            "path": real_p,
+            "size": sz,
+            "ext": ext,
+            "is_image": ext in IMAGE_MIME_TYPES,
+        })
+    return out
+
+
+def _format_attachments_for_task(task: str, attachments: list[dict[str, Any]]) -> str:
+    """Görev metnine ekli dosyaların tam yollarını ajan için anlaşılır biçimde ekler."""
+    if not attachments:
+        return task
+    already_missing = [a for a in attachments if a.get("path") and str(a["path"]) not in task]
+    if not already_missing:
+        return task
+    lines = ["[Ekli Dosyalar]:"]
+    for a in attachments:
+        p = a.get("path") or ""
+        nm = a.get("name") or os.path.basename(p)
+        sz = int(a.get("size") or 0)
+        sz_str = f"{sz / 1024:.1f} KB" if sz < 1024 * 1024 else f"{sz / (1024 * 1024):.2f} MB"
+        lines.append(f"- {nm}: {p} ({sz_str})")
+    block = "\n".join(lines)
+    return f"{task}\n\n{block}" if task else block
 
 NOTIF_TARGET_CHAT_ID = 900224672
 AJANCEVAPLARI_FILE = Path("/home/efe/Desktop/jev/projeler/odoo/ajancevaplari.txt")
 TELEGRAM_USERS_FILE = Path("/home/efe/Desktop/jev/projeler/odoo/telegram_kullanicilar.json")
+# eretnabot'a yazılan (gelen) mesajlar: eretnabot.py handle_message/handle_dosya her talebi buraya ekler
+ERETNABOT_TALEP_FILE = Path("/home/efe/Desktop/jev/projeler/odoo/telegramtalepler.txt")
+ERETNABOT_GELEN_DIR = "/home/efe/Desktop/jev/projeler/odoo/gelen_dosyalar"
 HERMES_STATE_DB = Path.home() / ".hermes" / "state.db"
-OPENCLAW_DEV_DB = Path.home() / ".openclaw" / "agents" / "dev" / "agent" / "openclaw-agent.sqlite"
 NOTIF_MIME_TYPES: dict[str, str] = {
     **IMAGE_MIME_TYPES,
     ".pdf": "application/pdf",
@@ -146,7 +359,8 @@ NOTIF_MIME_TYPES: dict[str, str] = {
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]|\r")
 DIRECTOR_ORDER_RE = re.compile(
-    r"🎬 Yönetici \([^)]+\):[^\n]*iş emri[^\n]*\n\x1b\[2m[\s\S]*?\x1b\[0m\r?\n*"
+    r"🎬 Yönetici \([^)]+\):[^\n]*(?:iş emri|seçilen yürütücü model)[^\n]*"
+    r"(?:\n[^\n]*🎬 Yönetici \([^)]+\):[^\n]*)*\n\x1b\[2m[\s\S]*?\x1b\[0m\r?\n*"
 )
 DIRECTOR_WAIT_RE = re.compile(
     r"🎬 Yönetici \([^)]+\):[^\n]*iş emri[^\n]*\s*$"
@@ -156,14 +370,21 @@ DIRECTOR_FALLBACK_RE = re.compile(
 )
 ROUTER_CMD_RE = re.compile(r"^\s*└─ Komut\s*:[^\n]*\n*", flags=re.MULTILINE)
 POST_DIRECTOR_LINE_RE = re.compile(
-    r"^\s*🎬 Yönetici \([^)]+\):\s*(?:sonuç denetleniyor|✓ \.jrc_context\.md|kalıcı değişiklik yok|not yazımı|not yazılamadı)"
+    r"^\s*🎬 Yönetici \([^)]+\):\s*(?:sonuç denetleniyor|seçilen yürütücü model|✓ \.jrc_context\.md|kalıcı değişiklik yok|not yazımı|not yazılamadı)"
 )
-POST_WORKER_LINE_RE = re.compile(r"^\s*✓ Ajan oturumu tamamlandı\.")
+POST_WORKER_LINE_RE = re.compile(
+    r"^\s*(?:✓ Ajan oturumu tamamlandı\.|🧠 Hafıza Notu \(|⚡ Sıfır-LLM Hızlı PDF Kancası \()"
+)
 RUNTIME_NOISE_RE = re.compile(
-    r"^\s*(?:root agent idle;\s*waiting for \d+ background task|[⏺●▶]\s+\w+\()"
+    r"^\s*(?:root agent idle;\s*waiting for \d+ background task|[⏺●▶]\s+\w+\(|(?:🔧|▶|💬)\s)"
 )
 INTERMEDIATE_STATUS_RE = re.compile(
-    r"(?:tamamlanması\s+bekleniyor|açılması\s+bekleniyor|tamamlanınca\s+.*doğrulayacağım)[.…]*\s*$",
+    r"(?:tamamlanması(?:nı)?\s+bekleniyor|tamamlanmasını\s+bekliyorum|açılması(?:nı)?\s+bekleniyor|bitmesini\s+bekliyorum|yanıt\s+bekliyorum|sonucunu\s+bekliyorum|sonuçları\s+bekliyorum|dönmesini\s+bekliyorum|tamamlanınca\s+.*doğrulayacağım|şimdi\s+.*(?:geçeceğim|doğruluyorum|kontrol\s+edeceğim|göndereceğim|tamamlayacağım|çalıştıracağım))[.…]*\s*$",
+    re.IGNORECASE,
+)
+KATEGORI_TAG_LINE_RE = re.compile(r"^\s*\[\s*KATEGOR(?:İ|I|ILER|İLER)\s*:\s*([^\]]+)\]\s*$", re.IGNORECASE)
+SONUC_TAG_LINE_RE = re.compile(
+    r"^\s*\[\s*(?:SONUC_NOTU|SONUÇ_NOTU|CONTEXT_HAFIZA|HAFIZA_NOTU)\s*:\s*([^\]]+)\]\s*$",
     re.IGNORECASE,
 )
 MD_LINK_RE = re.compile(r"\[([^\]]+)\]\((?:file://|https?://|/)[^)]+\)")
@@ -201,7 +422,7 @@ SUMMARY_VERIFY_SECTION_RE = re.compile(
     re.IGNORECASE,
 )
 SUMMARY_FILE_EXT_RE = re.compile(
-    r"\b[\w.-]+\.(?:py|js|ts|html|css|json|md|pdf|png|jpe?g|webp|gif|mp4|conf|service|sh|ico|svg|xml|sql|db)\b",
+    r"\b[\w.-]+\.(?:py|js|ts|html|css|json|md|pdf|png|jpe?g|webp|gif|mp4|webm|mov|mkv|m4v|conf|service|sh|ico|svg|xml|sql|db)\b",
     re.IGNORECASE,
 )
 
@@ -231,7 +452,7 @@ def extract_result_section(raw_text: str, dry_run: bool = False) -> str:
             m_cmd = ROUTER_CMD_RE.search(clean)
             if m_cmd:
                 body = clean[m_cmd.end():]
-            elif clean.lstrip().startswith("⚡ Jev") and "✗" not in clean and "Traceback" not in clean:
+            elif clean.lstrip().startswith("⚡ Jev") and "✗" not in clean and "⛔" not in clean and "Traceback" not in clean:
                 return ""
             else:
                 body = clean
@@ -255,18 +476,44 @@ def extract_result_section(raw_text: str, dry_run: bool = False) -> str:
         deduped.append(ln)
 
     # Ara "bekleniyor..." bildirim satırlarını, arkada nihai yanıt varsa düşür
-    idx = 0
-    while idx < len(deduped):
-        s = deduped[idx].strip()
-        if not s:
-            idx += 1
+    has_non_status = any(
+        ln.strip() and not INTERMEDIATE_STATUS_RE.search(ln.strip())
+        for ln in deduped
+    )
+    filtered: list[str] = []
+    for ln in deduped:
+        s = ln.strip()
+        if has_non_status and s and INTERMEDIATE_STATUS_RE.search(s):
             continue
-        if INTERMEDIATE_STATUS_RE.search(s) and any(x.strip() for x in deduped[idx + 1:]):
-            idx += 1
-            continue
-        break
+        filtered.append(ln)
 
-    return "\n".join(deduped[idx:]).strip()
+    # [KATEGORI: ...] etiketini gizle; [SONUC_NOTU: ...] etiketini varsa özet veya tek yanıt olarak biçimlendir
+    has_other_body = any(
+        ln.strip()
+        and not KATEGORI_TAG_LINE_RE.match(ln)
+        and not SONUC_TAG_LINE_RE.match(ln)
+        for ln in filtered
+    )
+    final_lines: list[str] = []
+    for ln in filtered:
+        if KATEGORI_TAG_LINE_RE.match(ln):
+            continue
+        m_sonuc = SONUC_TAG_LINE_RE.match(ln)
+        if m_sonuc:
+            note_val = m_sonuc.group(1).strip()
+            if not note_val:
+                continue
+            if has_other_body:
+                body_preview = " ".join(x.strip() for x in final_lines if x.strip())
+                if note_val[:60].lower() in body_preview.lower():
+                    continue
+                final_lines.append(f"📌 Özet: {note_val}")
+            else:
+                final_lines.append(note_val)
+            continue
+        final_lines.append(ln)
+
+    return "\n".join(final_lines).strip()
 
 
 def _clean_summary_md(line: str) -> str:
@@ -278,8 +525,8 @@ def _clean_summary_md(line: str) -> str:
     return s
 
 
-def _trim_summary_line(text: str, limit: int = 210) -> str:
-    if len(text) <= limit:
+def _trim_summary_line(text: str, limit: int = 0) -> str:
+    if limit <= 0 or len(text) <= limit:
         return text
     return text[: limit - 1].rstrip() + "…"
 
@@ -288,9 +535,9 @@ def summarize_result(
     raw_text: str,
     dry_run: bool = False,
     status: str | None = None,
-    max_lines: int = 10,
+    max_lines: int = 40,
 ) -> str:
-    """Ajanın nihai yanıtından yalnızca yapılan işlemleri özetleyen kısa listeyi döndürür."""
+    """Ajanın nihai yanıtını yarım cümle bırakmadan, okunaklı ve detaylı biçimde döndürür."""
     if not raw_text or not raw_text.strip():
         return ""
     if dry_run:
@@ -303,91 +550,66 @@ def summarize_result(
         return ""
 
     in_fence = False
-    content_lines: list[str] = []
+    out_lines: list[str] = []
     for ln in section.splitlines():
         stripped = ln.strip()
         if stripped.startswith("```") or stripped.startswith("~~~"):
             in_fence = not in_fence
             continue
         if in_fence:
+            if len(out_lines) < max_lines:
+                out_lines.append("  " + ln.rstrip())
             continue
         if stripped in ("---", "***", "___"):
             continue
         if stripped.startswith(("diff --git ", "--- a/", "+++ b/", "@@ ")):
             continue
-        if stripped.startswith("|") and stripped.endswith("|"):
-            continue
-        content_lines.append(ln)
-
-    selected: list[str] = []
-    fallback_plain: list[str] = []
-    current_sec = ""
-    lead_taken = False
-
-    for ln in content_lines:
-        stripped = ln.strip()
         if not stripped:
+            if out_lines and out_lines[-1] != "":
+                out_lines.append("")
+            continue
+
+        # Tablo ayırıcı satırlarını (`|---|---|`) atla, veri satırlarını okunaklı göster
+        if stripped.startswith("|") and stripped.endswith("|"):
+            cells = [ _clean_summary_md(c) for c in stripped.strip("|").split("|") ]
+            if all(not c or set(c) <= set("-: ") for c in cells):
+                continue
+            row_txt = " · ".join(c for c in cells if c)
+            if row_txt:
+                out_lines.append("• " + row_txt)
             continue
 
         m_head = SUMMARY_HEADING_RE.match(stripped) or SUMMARY_BOLD_HEADING_RE.match(stripped)
         if m_head:
-            current_sec = _clean_summary_md(m_head.group(1)).rstrip(":")
+            head_txt = _clean_summary_md(m_head.group(1)).rstrip(":")
+            if head_txt:
+                out_lines.append(f"▸ {head_txt}:")
             continue
 
-        m_inline_lbl = SUMMARY_INLINE_LABEL_RE.match(stripped)
-        if m_inline_lbl:
-            lbl = _clean_summary_md(m_inline_lbl.group(1)).rstrip(":")
-            current_sec = lbl if (SUMMARY_SKIP_SECTION_RE.search(lbl) or SUMMARY_VERIFY_SECTION_RE.search(lbl)) else ""
+        m_bul = SUMMARY_BULLET_RE.match(ln)
+        if m_bul:
+            indent_len = len(m_bul.group(1))
+            body_txt = _clean_summary_md(m_bul.group(2))
+            if not body_txt or SUMMARY_HOUSEKEEPING_RE.search(body_txt):
+                continue
+            prefix = "  • " if indent_len >= 2 else "• "
+            out_lines.append(prefix + body_txt)
+            continue
 
         cleaned = _clean_summary_md(stripped)
         if not cleaned:
             continue
         if SUMMARY_HOUSEKEEPING_RE.search(cleaned) and len(cleaned) < 260:
             continue
+        out_lines.append(cleaned)
 
-        if len(fallback_plain) < 5:
-            fallback_plain.append(_trim_summary_line(cleaned, 220))
-
-        m_bul = SUMMARY_BULLET_RE.match(ln)
-        if not lead_taken and not m_bul and not current_sec and not m_inline_lbl:
-            lead_taken = True
-            selected.append(_trim_summary_line(cleaned, 220))
-            continue
-
-        if SUMMARY_SKIP_SECTION_RE.search(current_sec):
-            continue
-        if SUMMARY_VERIFY_SECTION_RE.search(current_sec) and len(selected) >= 3:
-            continue
-
-        if m_bul:
-            indent_len = len(m_bul.group(1))
-            body_txt = _clean_summary_md(m_bul.group(2))
-            if not body_txt or SUMMARY_HOUSEKEEPING_RE.search(body_txt):
-                continue
-            if body_txt.endswith(":") and len(body_txt) < 65 and not SUMMARY_ACTION_VERB_RE.search(body_txt):
-                continue
-            prefix = "  • " if indent_len >= 2 else "• "
-            has_verb = bool(SUMMARY_ACTION_VERB_RE.search(body_txt))
-            has_concrete = (
-                ("→" in body_txt)
-                or bool(SUMMARY_FILE_EXT_RE.search(body_txt))
-                or (":" in body_txt[:45])
-            )
-            if has_verb or has_concrete:
-                selected.append(prefix + _trim_summary_line(body_txt, 200))
-        elif m_inline_lbl:
-            selected.append("• " + _trim_summary_line(cleaned, 200))
-        else:
-            if SUMMARY_ACTION_VERB_RE.search(cleaned):
-                selected.append(_trim_summary_line(cleaned, 200))
-
-        if len(selected) >= max_lines:
+        if len([x for x in out_lines if x]) >= max_lines:
             break
 
-    if not selected:
-        selected = fallback_plain[:4]
+    while out_lines and out_lines[-1] == "":
+        out_lines.pop()
 
-    return "\n".join(selected[:max_lines]).strip()
+    return "\n".join(out_lines).strip()
 
 
 def _sync_odoo_token(tok: str) -> None:
@@ -625,13 +847,8 @@ def _load_job_meta(job_id: str) -> dict[str, Any] | None:
     return meta
 
 
-def list_jobs(limit: int = 200) -> list[dict[str, Any]]:
-    WEB_JOBS_DIR.mkdir(parents=True, exist_ok=True)
-    items: list[dict[str, Any]] = []
-    for f in WEB_JOBS_DIR.glob("*.json"):
-        meta = _load_job_meta(f.stem)
-        if meta:
-            items.append(meta)
+def list_jobs(limit: int = 100) -> list[dict[str, Any]]:
+    items = _all_job_metas()
     items.sort(
         key=lambda m: (
             int(m.get("no") or 0),
@@ -646,14 +863,28 @@ def list_jobs(limit: int = 200) -> list[dict[str, Any]]:
 # ── Görev kuyruğu (FIFO): aynı anda tek ajan görevi çalışır ─────────────────
 _QUEUE_COND = threading.Condition()
 _PROCS: dict[str, subprocess.Popen] = {}
+_TERMINAL_JOB_CACHE: dict[str, tuple[int, int, dict[str, Any]]] = {}
 
 
 def _all_job_metas() -> list[dict[str, Any]]:
     WEB_JOBS_DIR.mkdir(parents=True, exist_ok=True)
     out: list[dict[str, Any]] = []
     for f in WEB_JOBS_DIR.glob("*.json"):
-        meta = _load_job_meta(f.stem)
+        stem = f.stem
+        try:
+            st = f.stat()
+        except OSError:
+            continue
+        cached = _TERMINAL_JOB_CACHE.get(stem)
+        if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            out.append(dict(cached[2]))
+            continue
+        meta = _load_job_meta(stem)
         if meta:
+            if meta.get("status") not in ("running", "queued"):
+                _TERMINAL_JOB_CACHE[stem] = (st.st_mtime_ns, st.st_size, dict(meta))
+            else:
+                _TERMINAL_JOB_CACHE.pop(stem, None)
             out.append(meta)
     return out
 
@@ -703,7 +934,18 @@ def _launch_job(meta: dict[str, Any]) -> None:
         _PROCS[job_id] = proc
 
     def _wait_and_kick() -> None:
-        proc.wait()
+        wt = jrc_director.job_timeout()
+        ceiling = (wt * (1 + MAX_INTERRUPTED_RETRIES) + 360.0) if wt else None  # analiz + yönetici + yeniden denemeler üst tavanı
+        try:
+            proc.wait(timeout=ceiling)
+        except subprocess.TimeoutExpired:
+            jrc_director.terminate_process_tree(proc.pid)
+            try:
+                with log_path.open("a", encoding="utf-8") as lf:
+                    lf.write(f"\n⏱️ İşçi üst zaman aşımı ({int(ceiling or 0)} sn): süreç ağacı sonlandırıldı.\n")
+            except OSError:
+                pass
+            proc.wait()
         _kick_queue()  # iş biter bitmez sıradakini başlat
 
     threading.Thread(target=_wait_and_kick, daemon=True).start()
@@ -742,12 +984,23 @@ def _dispatcher_loop() -> None:
                 _dispatch_once()
             except Exception as exc:  # dağıtıcı asla ölmemeli
                 print(f"Kuyruk dağıtıcı hatası: {exc}", file=sys.stderr, flush=True)
-            _QUEUE_COND.wait(timeout=1.5)
+            _QUEUE_COND.wait(timeout=5.0)
 
 
 def _kick_queue() -> None:
     with _QUEUE_COND:
         _QUEUE_COND.notify_all()
+
+
+def _is_job_cancelled(job_id: str) -> bool:
+    p = _job_meta_path(job_id)
+    if not p.exists():
+        return False
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        return isinstance(raw, dict) and raw.get("status") == "cancelled"
+    except (OSError, ValueError):
+        return False
 
 
 def cancel_queued(job_id: str) -> tuple[bool, str]:
@@ -762,6 +1015,57 @@ def cancel_queued(job_id: str) -> tuple[bool, str]:
         _save_job_meta(job_id, meta)
         _job_log_path(job_id).open("a", encoding="utf-8").write("⊘ Sıradan çıkarıldı (iptal).\n")
     return True, "İptal edildi."
+
+
+def stop_job(job_id: str) -> tuple[bool, str]:
+    proc: subprocess.Popen | None = None
+    pid: int | None = None
+    with _QUEUE_COND:
+        meta = _load_job_meta(job_id)
+        if not meta:
+            return False, f"İş bulunamadı: {job_id}"
+        st = meta.get("status")
+        if st == "queued":
+            ok, msg = cancel_queued(job_id)
+            if ok:
+                _QUEUE_COND.notify_all()
+            return ok, msg
+        if st != "running":
+            return False, f"Yalnızca çalışan veya sıradaki işler durdurulabilir (mevcut durum: {st})."
+
+        raw_pid = meta.get("pid")
+        proc = _PROCS.get(job_id)
+        if raw_pid is not None:
+            try:
+                pid = int(raw_pid)
+            except (TypeError, ValueError):
+                pid = None
+        if pid is None and proc is not None:
+            pid = proc.pid
+
+        meta["status"] = "cancelled"
+        meta["finished_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        meta["exit_code"] = 130
+        meta["stopped_by_user"] = True
+        _save_job_meta(job_id, meta)
+
+        try:
+            with _job_log_path(job_id).open("a", encoding="utf-8") as lf:
+                lf.write("\n⛔ Kullanıcı tarafından durduruldu.\n")
+        except OSError:
+            pass
+
+        if pid is not None and pid > 1 and pid != os.getpid():
+            jrc_director.terminate_process_tree(pid)
+        _PROCS.pop(job_id, None)
+        if proc is not None:
+            try:
+                proc.wait(timeout=2.0)
+            except Exception:
+                pass
+
+    _kick_queue()
+    return True, "İşlem durduruldu."
 
 
 def _record_odoo_audit(entry: dict[str, Any]) -> None:
@@ -781,8 +1085,12 @@ def enqueue_job(
     user_name: str | None = None,
     user_login: str | None = None,
     source: str | None = None,
+    etiket: str | None = None,
+    attachments: Any = None,
 ) -> tuple[bool, dict[str, Any]]:
     task = str(task or "").strip()
+    norm_attachments = _normalize_attachments(attachments)
+    task = _format_attachments_for_task(task, norm_attachments).strip()
     if not task:
         return False, {"ok": False, "error": "Görev metni (task) boş olamaz."}
 
@@ -793,7 +1101,7 @@ def enqueue_job(
         return False, {"ok": False, "error": f"Çalışma dizini bulunamadı: {cwd_path}"}
 
     raw_tool = str(tool or "").strip().lower()
-    norm_tool = raw_tool if raw_tool in ("claude", "agy") else "auto"
+    norm_tool = "agy"
     is_dry = bool(dry_run)
 
     with _QUEUE_COND:
@@ -839,8 +1147,14 @@ def enqueue_job(
             meta["user_login"] = str(user_login)
         if source:
             meta["source"] = str(source)
+        # Etiket (ör. "kayserimimar"): yalnızca filtre/sınıflama içindir; cwd/kapsamı değiştirmez
+        etk = str(etiket or "").strip().lower()
+        if etk and re.fullmatch(r"[a-z0-9_-]{1,32}", etk):
+            meta["etiket"] = etk
         if is_odoo_job:
             meta["scope"] = "eretna"
+        if norm_attachments:
+            meta["attachments"] = norm_attachments
 
         meta["no"] = _next_emir_no(job_id)
         _save_job_meta(job_id, meta)
@@ -864,6 +1178,7 @@ def enqueue_job(
             "tool": norm_tool,
             "dry_run": is_dry,
             "task": task,
+            **({"attachments": norm_attachments} if norm_attachments else {}),
         })
 
     return True, {
@@ -906,7 +1221,7 @@ def _job_detail_payload(job_id: str, offset: int = 0) -> tuple[int, dict[str, An
 
     return int(HTTPStatus.OK), {
         "ok": True,
-        "ui_ver": 8,
+        "ui_ver": 22,
         **meta,
         "queue_pos": _queue_positions().get(job_id),
         "output": full_output,
@@ -917,7 +1232,7 @@ def _job_detail_payload(job_id: str, offset: int = 0) -> tuple[int, dict[str, An
     }
 
 
-def _list_jobs_for_user(uid: int | None, limit: int = 200) -> dict[str, Any]:
+def _list_jobs_for_user(uid: int | None, limit: int = 100) -> dict[str, Any]:
     jobs = list_jobs(limit)
     pos = _queue_positions()
     filtered: list[dict[str, Any]] = []
@@ -937,16 +1252,16 @@ def _list_jobs_for_user(uid: int | None, limit: int = 200) -> dict[str, Any]:
                     raw_str,
                     dry_run=bool(j_copy.get("dry_run")),
                     status=j_copy.get("status"),
-                    max_lines=4,
+                    max_lines=8,
                 )
                 lines = [ln.strip() for ln in res_sec.splitlines() if ln.strip()]
-                j_copy["summary"] = "\n".join(lines[:4])[:360] if lines else ""
+                j_copy["summary"] = "\n".join(lines[:8]) if lines else ""
             except OSError:
                 j_copy["summary"] = ""
         else:
             j_copy["summary"] = ""
         filtered.append(j_copy)
-    return {"ok": True, "ui_ver": 8, "jobs": filtered, "queue_len": len(pos)}
+    return {"ok": True, "ui_ver": 22, "jobs": filtered, "queue_len": len(pos)}
 
 
 def _handle_bridge_request(req: dict[str, Any]) -> dict[str, Any]:
@@ -962,6 +1277,32 @@ def _handle_bridge_request(req: dict[str, Any]) -> dict[str, Any]:
     ulogin = str(req.get("user_login") or "").strip() or None
 
     if action == "run":
+        bridge_attachments: list[Any] | None = None
+        raw_atts = req.get("attachments")
+        if isinstance(raw_atts, list):
+            addon_real = os.path.realpath(os.path.expanduser(ODOO_AI_CWD))
+            filtered_atts: list[Any] = []
+            for item in raw_atts[:20]:
+                if isinstance(item, str):
+                    p = item.strip()
+                elif isinstance(item, dict):
+                    p = str(item.get("path") or "").strip()
+                else:
+                    continue
+                if not p or "\x00" in p:
+                    continue
+                if p.startswith(ODOO_CONTAINER_ADDONS_PREFIX):
+                    p = ODOO_HOST_ADDONS_PREFIX + p[len(ODOO_CONTAINER_ADDONS_PREFIX):]
+                rp = os.path.realpath(p)
+                try:
+                    if os.path.commonpath([rp, addon_real]) == addon_real and rp != addon_real:
+                        if isinstance(item, dict):
+                            filtered_atts.append({**item, "path": rp})
+                        else:
+                            filtered_atts.append(rp)
+                except ValueError:
+                    continue
+            bridge_attachments = filtered_atts
         ok, payload = enqueue_job(
             task=str(req.get("task") or ""),
             tool=str(req.get("tool") or "auto"),
@@ -970,11 +1311,12 @@ def _handle_bridge_request(req: dict[str, Any]) -> dict[str, Any]:
             user_name=uname,
             user_login=ulogin,
             source=str(req.get("source") or "odoo_yonetim"),
+            attachments=bridge_attachments,
         )
         return {**payload, "status_code": 200 if ok else 400}
 
     if action == "jobs":
-        return {**_list_jobs_for_user(uid, limit=200), "status_code": 200}
+        return {**_list_jobs_for_user(uid, limit=100), "status_code": 200}
 
     if action == "job":
         job_id = str(req.get("id") or req.get("job_id") or "").strip()
@@ -1001,6 +1343,16 @@ def _handle_bridge_request(req: dict[str, Any]) -> dict[str, Any]:
         _kick_queue()
         return {"ok": ok, "status_code": 200 if ok else 400, "message": msg, "error": None if ok else msg}
 
+    if action == "stop":
+        job_id = str(req.get("id") or req.get("job_id") or "").strip()
+        meta = _load_job_meta(job_id)
+        if not meta:
+            return {"ok": False, "status_code": 404, "error": f"İş bulunamadı: {job_id}"}
+        if uid is not None and uid != 2 and meta.get("user_id") != uid:
+            return {"ok": False, "status_code": 403, "error": "Başka kullanıcının görevini durduramazsınız."}
+        ok, msg = stop_job(job_id)
+        return {"ok": ok, "status_code": 200 if ok else 400, "message": msg, "error": None if ok else msg}
+
     return {"ok": False, "status_code": 400, "error": f"Bilinmeyen köprü komutu: {action}"}
 
 
@@ -1010,6 +1362,9 @@ def _bridge_loop() -> None:
         if ODOO_BRIDGE_DIR.parent.is_dir():
             ODOO_BRIDGE_DIR.mkdir(parents=True, exist_ok=True)
             os.chmod(ODOO_BRIDGE_DIR, 0o777)
+        if ODOO_AI_UPLOADS_DIR.parent.is_dir():
+            ODOO_AI_UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+            os.chmod(ODOO_AI_UPLOADS_DIR, 0o777)
     except OSError:
         pass
     ensure_token()
@@ -1048,6 +1403,14 @@ def _bridge_loop() -> None:
         time.sleep(0.08)
 
 
+def _load_odoo_sandbox_creds() -> dict[str, str]:
+    """projeler/odoo/.env dosyasından YALNIZCA 4 ODOO_* değişkenini okur (diğer sırlara dokunmaz)."""
+    creds = jrc_odoo_rpc.parse_odoo_env(ODOO_ENV_FILE)
+    if all(creds.get(k) for k in jrc_odoo_rpc.ODOO_KEYS):
+        return {k: creds[k] for k in jrc_odoo_rpc.ODOO_KEYS}
+    return {}
+
+
 def _build_eretna_bwrap_cmd(
     cmd: list[str],
     addon_cwd: Path,
@@ -1065,6 +1428,17 @@ def _build_eretna_bwrap_cmd(
     if claude_json.exists():
         try:
             shutil.copy2(claude_json, sandbox_home / ".claude.json")
+        except OSError:
+            pass
+
+    odoo_creds = _load_odoo_sandbox_creds()
+    if odoo_creds:
+        creds_target = sandbox_home / ".odoo_creds.json"
+        try:
+            fd = os.open(str(creds_target), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as cf:
+                json.dump(odoo_creds, cf, ensure_ascii=False)
+            os.chmod(creds_target, 0o600)
         except OSError:
             pass
 
@@ -1094,10 +1468,21 @@ def _build_eretna_bwrap_cmd(
     if creds_file.exists():
         bwrap_cmd.extend(["--ro-bind", str(creds_file), f"{sandbox_home_mount}/.claude/.credentials.json"])
 
+    if ODOO_RPC_SCRIPT.is_file():
+        sb_bin_dir = sandbox_home / "bin"
+        sb_bin_dir.mkdir(parents=True, exist_ok=True)
+        (sb_bin_dir / "odoo_rpc").touch(exist_ok=True)
+        bwrap_cmd.extend(["--ro-bind", str(ODOO_RPC_SCRIPT), f"{sandbox_home_mount}/bin/odoo_rpc"])
+
     for ro_sub in (".local/bin", ".local/share/claude", ".nvm"):
         src = home_dir / ro_sub
         if src.exists():
             bwrap_cmd.extend(["--ro-bind", str(src), str(src)])
+
+    # Yerel Ollama yürütücüsü (jrc_ollama_agent.py) sandbox içinde de çalışabilsin.
+    ollama_agent = Path(__file__).resolve().parent / "jrc_ollama_agent.py"
+    if ollama_agent.is_file():
+        bwrap_cmd.extend(["--ro-bind", str(ollama_agent), str(ollama_agent)])
 
     if report_path is not None:
         report_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1106,9 +1491,12 @@ def _build_eretna_bwrap_cmd(
         bwrap_cmd.extend(["--bind", str(report_path), sb_report])
         sandbox_report_path = Path(sb_report)
 
+    host_path = os.environ.get("PATH") or "/usr/local/bin:/usr/bin:/bin"
+    sandbox_path = f"{sandbox_home_mount}/bin:{host_path}"
     bwrap_cmd.extend([
         "--bind", str(addon_cwd), str(addon_cwd),
         "--setenv", "HOME", sandbox_home_mount,
+        "--setenv", "PATH", sandbox_path,
         "--chdir", str(addon_cwd),
     ])
     bwrap_cmd.extend(cmd)
@@ -1117,6 +1505,39 @@ def _build_eretna_bwrap_cmd(
         shutil.rmtree(sandbox_home, ignore_errors=True)
 
     return bwrap_cmd, sandbox_report_path, _cleanup
+
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+MAX_INTERRUPTED_RETRIES = 2
+
+
+def _tail_ends_with_interrupted(text: str) -> bool:
+    if not text:
+        return False
+    cleaned = _ANSI_ESCAPE_RE.sub("", text).replace("\r", "")
+    lines = [ln.strip().lower() for ln in cleaned.splitlines() if ln.strip()]
+    return any(ln == "error: interrupted" for ln in lines[-3:])
+
+
+def _read_log_tail(log_path: Path, start_offset: int = 0, max_bytes: int = 4096) -> str:
+    try:
+        size = log_path.stat().st_size
+        if size <= start_offset:
+            return ""
+        read_from = max(start_offset, size - max_bytes)
+        with log_path.open("rb") as f:
+            f.seek(read_from)
+            return f.read(size - read_from).decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def _has_interrupted_error(tail: str, log_path: Path | None = None, log_offset: int = 0) -> bool:
+    if _tail_ends_with_interrupted(tail):
+        return True
+    if log_path is not None:
+        return _tail_ends_with_interrupted(_read_log_tail(log_path, start_offset=log_offset))
+    return False
 
 
 def run_worker(job_id: str) -> int:
@@ -1141,20 +1562,17 @@ def run_worker(job_id: str) -> int:
 
     raw_tool = str(meta.get("tool") or "").strip().lower()
     bwrap_available = bool(shutil.which("bwrap"))
+    # Alt model ailesi yöneticiye göre: Opus → claude modelleri, Argon → agy modelleri.
+    forced_tool: str | None = jrc_director.executor_tool()
+    skip_perms = True
+    extra_cli_args: list[str] | None = None
     if is_eretna:
-        # Sandbox izolasyonu için Odoo işlerinde Claude CLI kullanılır (agy ek keyring/db gerektirir).
-        forced_tool: str | None = "claude"
-        skip_perms = bwrap_available
-        extra_cli_args: list[str] | None = (
-            None
-            if bwrap_available
-            else ["--permission-mode", "dontAsk", "--allowedTools", "Read,Grep,Glob,Edit,Write"]
-        )
         sys_prompt: str | None = ERETNA_SYSTEM_PROMPT
+        if allowed_uid is not None:
+            _ad = str(meta.get("user_name") or "personel")[:60]
+            sys_prompt += " " + ERETNA_ARAYUZ_PROMPT.format(ad=_ad, uid=allowed_uid)
+            sys_prompt += " " + ERETNA_CIHAZ_PROMPT.format(ad=_ad, uid=allowed_uid)
     else:
-        forced_tool = raw_tool if raw_tool in ("claude", "agy") else None
-        skip_perms = True
-        extra_cli_args = None
         sys_prompt = None
 
     dry_run = bool(meta.get("dry_run", False))
@@ -1170,15 +1588,25 @@ def run_worker(job_id: str) -> int:
             cwd=target_cwd,
             forced_tool=forced_tool,
         )
+        stream_cli_args = (
+            ["--output-format", "stream-json", "--verbose"]
+            if decision.get("tool") == "claude"
+            else ["--output-format", "stream-json"]
+        )
+        worker_extra_args = list(extra_cli_args or []) + stream_cli_args
         cmd = router.build_cli_command(
             decision=decision,
             task=task,
             print_mode=True,
             skip_permissions=skip_perms,
-            extra_args=extra_cli_args,
+            extra_args=worker_extra_args,
             allowed_user_id=allowed_uid,
             system_prompt=sys_prompt,
         )
+        if _is_job_cancelled(job_id):
+            if prefetch:
+                prefetch.cancel()
+            return 130
         meta["decision"] = decision
         meta["command"] = cmd
         if is_eretna:
@@ -1190,7 +1618,7 @@ def run_worker(job_id: str) -> int:
         director_active = jrc_director.active_for(decision)
         prefetch = jrc_director.resolve_prefetch(prefetch, decision)
         director_str = (
-            f"açık ({jrc_director.director_name()})"
+            f"açık ({jrc_director.director_label()})"
             if director_active
             else "atlandı / doğrudan yürütme"
         )
@@ -1213,6 +1641,8 @@ def run_worker(job_id: str) -> int:
             if emir_nums
             else ""
         )
+        cats_list = decision.get("categories") or jrc_context.classify_task_categories(task, cwd=target_cwd)
+        cats_line = f"  ├─ Kategori Haf. : {', '.join(f'{c}_context_hafiza' for c in cats_list)} (son {jrc_context.CATEGORY_LAST_N} emir)\n"
         print(
             f"⚡ Jev Router [{decision.get('decision_model', '')} · {decision.get('latency_ms', 0)} ms]\n"
             f"{emir_line}"
@@ -1223,6 +1653,7 @@ def run_worker(job_id: str) -> int:
             f"karmaşıklık={m.get('complexity_level', '?')} ({m.get('complexity_score', 0)}) | "
             f"kritiklik={m.get('critical_probability', 0)}\n"
             f"  ├─ Yönetici      : {director_str}\n"
+            f"{cats_line}"
             f"{ref_line}"
             f"  ├─ Çalışma Dizini: {target_cwd}\n"
             f"  └─ Komut         : {cmd_preview}\n",
@@ -1230,14 +1661,22 @@ def run_worker(job_id: str) -> int:
         )
 
         if dry_run:
+            if _is_job_cancelled(job_id):
+                return 130
             if emir_ctx:
                 print(f"{emir_ctx}\n", flush=True)
             print("✓ Dry-run tamamlandı (komut çalıştırılmadı).", flush=True)
-            meta["status"] = "done"
-            meta["exit_code"] = 0
-            meta["finished_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
-            _save_job_meta(job_id, meta)
+            if not _is_job_cancelled(job_id):
+                meta["status"] = "done"
+                meta["exit_code"] = 0
+                meta["finished_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                _save_job_meta(job_id, meta)
             return 0
+
+        if _is_job_cancelled(job_id):
+            if prefetch:
+                prefetch.cancel()
+            return 130
 
         # Görev öncesi .jrc_context.md ortak hafıza ve gate.jsonl defter kaydı
         try:
@@ -1248,58 +1687,173 @@ def run_worker(job_id: str) -> int:
 
         os.chdir(target_cwd)
 
+        try:
+            import jrc_pdf
+            fast_pdf = None if is_eretna else jrc_pdf.parse_fast_emir_pdf_request(task)
+        except Exception:
+            fast_pdf = None
+
         cmd_wrapper = (
             (lambda c, rp: _build_eretna_bwrap_cmd(c, target_cwd, report_path=rp))
             if (is_eretna and bwrap_available)
             else None
         )
 
-        if director_active:
-            rc = jrc_director.run(
-                task,
-                decision,
-                target_cwd,
-                True,
-                lambda brief: router.build_cli_command(
-                    decision=decision,
-                    task=task,
-                    print_mode=True,
-                    skip_permissions=skip_perms,
-                    extra_args=extra_cli_args,
-                    brief=brief,
-                    allowed_user_id=allowed_uid,
-                    system_prompt=sys_prompt,
-                ),
-                prefetch=prefetch,
-                allowed_user_id=allowed_uid,
-                cmd_wrapper=cmd_wrapper,
+        wt = jrc_director.job_timeout()
+        log_path = _job_log_path(job_id)
+        retries = 0
+        rc = 1
+        director_state_prev: dict[str, Any] = {}
+        interrupted_detected = False
+
+        if fast_pdf is not None:
+            target_no, send_tg = fast_pdf
+            print(
+                f"⚡ Sıfır-LLM Hızlı PDF Kancası (jrc_pdf.py): emir{target_no} PDF raporu üretiliyor...\n",
+                flush=True,
             )
+            rc, tail, _ = jrc_pdf.run_fast_emir_pdf_cli(target_no, send_telegram=send_tg)
+            print(tail, flush=True)
+            director_active = False
         else:
-            if cmd_wrapper is not None:
-                wrapped_cmd, _, cleanup_fn = cmd_wrapper(cmd, None)
+            while True:
                 try:
-                    rc = subprocess.run(wrapped_cmd, cwd=str(target_cwd), stdin=subprocess.DEVNULL).returncode
-                finally:
-                    cleanup_fn()
-            else:
-                rc = subprocess.run(cmd, cwd=str(target_cwd), stdin=subprocess.DEVNULL).returncode
+                    log_offset = log_path.stat().st_size
+                except OSError:
+                    log_offset = 0
+
+                tail = ""
+                user_cancelled = False
+                if director_active:
+                    can_retry_more = retries < MAX_INTERRUPTED_RETRIES
+                    director_state: dict[str, Any] = {}
+
+                    def _build_worker_cmd(brief: str | None) -> list[str]:
+                        c = router.build_cli_command(
+                            decision=decision,
+                            task=task,
+                            print_mode=True,
+                            skip_permissions=skip_perms,
+                            extra_args=worker_extra_args,
+                            brief=brief,
+                            allowed_user_id=allowed_uid,
+                            system_prompt=sys_prompt,
+                        )
+                        meta["decision"] = decision
+                        meta["command"] = c
+                        _save_job_meta(job_id, meta)
+                        return c
+
+                    rc = jrc_director.run(
+                        task,
+                        decision,
+                        target_cwd,
+                        True,
+                        _build_worker_cmd,
+                        prefetch=prefetch if retries == 0 else None,
+                        allowed_user_id=allowed_uid,
+                        cmd_wrapper=cmd_wrapper,
+                        timeout_s=wt,
+                        resume_session=director_state_prev.get("session") if retries > 0 else None,
+                        reuse_work_order=director_state_prev.get("work_order") if retries > 0 else None,
+                        skip_note_if=lambda _rc, _tail: (
+                            _is_job_cancelled(job_id)
+                            or (can_retry_more and _rc != 124 and _has_interrupted_error(_tail, log_path, log_offset))
+                        ),
+                        state_out=director_state,
+                    )
+                    tail = str(director_state.get("tail") or "")
+                    user_cancelled = bool(director_state.get("user_cancelled"))
+                else:
+                    if cmd_wrapper is not None:
+                        wrapped_cmd, _, cleanup_fn = cmd_wrapper(cmd, None)
+                        try:
+                            rc, tail, _ = jrc_director.run_cmd_with_timeout(
+                                wrapped_cmd, target_cwd, capture=True, timeout_s=wt, stdin=subprocess.DEVNULL
+                            )
+                        finally:
+                            cleanup_fn()
+                    else:
+                        rc, tail, _ = jrc_director.run_cmd_with_timeout(
+                            cmd, target_cwd, capture=True, timeout_s=wt, stdin=subprocess.DEVNULL
+                        )
+
+                if _is_job_cancelled(job_id):
+                    break
+
+                interrupted_detected = (
+                    not user_cancelled
+                    and rc != 124
+                    and _has_interrupted_error(tail, log_path, log_offset)
+                )
+                if interrupted_detected and retries < MAX_INTERRUPTED_RETRIES:
+                    retries += 1
+                    if not _is_job_cancelled(job_id):
+                        meta["retries"] = retries
+                        _save_job_meta(job_id, meta)
+                    else:
+                        break
+                    if director_active:
+                        director_state_prev = dict(director_state)
+                    print(
+                        f"\n↻ error: interrupted algılandı, emir yeniden deneniyor ({retries}/{MAX_INTERRUPTED_RETRIES})\n",
+                        flush=True,
+                    )
+                    continue
+                break
 
         jrc._refresh_tokens_bg()
+        if _is_job_cancelled(job_id):
+            return 130
+
+        if not director_active:
+            try:
+                raw_log_str = log_path.read_bytes().decode("utf-8", errors="replace") if log_path.exists() else tail
+                sum_txt = summarize_result(
+                    raw_log_str,
+                    dry_run=False,
+                    status="done" if (rc == 0 and not interrupted_detected) else "error",
+                    max_lines=3,
+                )
+                combined_res = f"{tail}\n{sum_txt}" if sum_txt else tail
+                rec_info = jrc_context.record_order_result(
+                    target_cwd,
+                    task=task,
+                    result_text=combined_res,
+                    categories=decision.get("categories"),
+                    no=emir_no,
+                )
+                meta["categories"] = rec_info.get("categories")
+                meta["result_note"] = rec_info.get("note")
+                print(
+                    f"\n🧠 Hafıza Notu ({', '.join(f'{c}_context_hafiza' for c in rec_info['categories'])} & context_hafiza): "
+                    f"{rec_info['note']}",
+                    flush=True,
+                )
+            except Exception as exc:
+                print(f"\n⚠️ Kategori hafıza notu yazılamadı: {exc}", file=sys.stderr, flush=True)
+
         try:
             jrc_context.sync_workspace_memory(target_cwd)
             print("\n✓ Ajan oturumu tamamlandı. .jrc_context.md hafızası güncellendi.", flush=True)
         except Exception:
             pass
 
-        meta["status"] = "done" if rc == 0 else "error"
+        if _is_job_cancelled(job_id):
+            return 130
+        if retries > 0:
+            meta["retries"] = retries
+        meta["status"] = "done" if (rc == 0 and not interrupted_detected) else "error"
         meta["exit_code"] = int(rc)
         meta["finished_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
         _save_job_meta(job_id, meta)
-        return int(rc)
+        return 1 if (rc == 0 and interrupted_detected) else int(rc)
 
     except Exception as exc:
         if prefetch:
             prefetch.cancel()
+        if _is_job_cancelled(job_id):
+            return 130
         print(f"\n✗ Görev yürütme hatası: {exc}", file=sys.stderr, flush=True)
         meta["status"] = "error"
         meta["exit_code"] = 1
@@ -1360,9 +1914,7 @@ def _make_notif_item(
     att_exists = bool(att_clean and os.path.isfile(os.path.realpath(att_clean)))
     service_name = (service or "").strip()
     if not service_name:
-        if source == "openclaw":
-            service_name = "peribot (OpenClaw)"
-        elif source == "hermes":
+        if source == "hermes":
             service_name = "Hermes"
         else:
             service_name = (bot or source or "bilinmeyen").strip()
@@ -1465,72 +2017,6 @@ def _parse_ajancevaplari_tail(
     return items[:limit]
 
 
-def _read_openclaw_notifs(limit: int = 40) -> list[dict[str, Any]]:
-    """OpenClaw (`peribot`) yerel SQLite transcript'inden doğrudan Telegram yanıtlarını okur (salt okunur)."""
-    if not OPENCLAW_DEV_DB.is_file():
-        return []
-    out: list[dict[str, Any]] = []
-    conn: sqlite3.Connection | None = None
-    try:
-        conn = sqlite3.connect(f"file:{OPENCLAW_DEV_DB}?mode=ro", uri=True, timeout=1.0)
-        sids = [
-            r[0]
-            for r in conn.execute(
-                """
-                SELECT DISTINCT sw.session_id
-                FROM session_windows sw
-                LEFT JOIN conversations c ON sw.primary_conversation_id = c.conversation_id
-                WHERE sw.channel = 'telegram'
-                  AND (sw.session_key LIKE ? OR c.peer_id = ?)
-                """,
-                (f"%:{NOTIF_TARGET_CHAT_ID}", str(NOTIF_TARGET_CHAT_ID)),
-            ).fetchall()
-            if r[0]
-        ]
-        if not sids:
-            return []
-        placeholders = ",".join("?" for _ in sids)
-        rows = conn.execute(
-            f"""
-            SELECT timestamp, text
-            FROM session_transcript_fts
-            WHERE session_id IN ({placeholders}) AND role = 'assistant'
-            ORDER BY rowid DESC
-            LIMIT ?
-            """,
-            (*sids, max(limit * 3, 60)),
-        ).fetchall()
-        for ts_ms, txt in rows:
-            clean = (txt or "").strip()
-            if not clean or clean == "NO_REPLY" or clean.startswith("OpenClaw stopped this turn:"):
-                continue
-            ts_sec = float(ts_ms) / 1000.0 if float(ts_ms) > 1e12 else float(ts_ms)
-            t_str = datetime.fromtimestamp(ts_sec).strftime("%Y-%m-%d %H:%M:%S")
-            out.append(
-                _make_notif_item(
-                    source="openclaw",
-                    time_str=t_str,
-                    ts=ts_sec,
-                    bot="peribot",
-                    kind="CEVAP",
-                    recipient="@mustafaulker34",
-                    text=clean,
-                    service="peribot (OpenClaw)",
-                )
-            )
-            if len(out) >= limit:
-                break
-    except Exception:
-        return []
-    finally:
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
-    return out
-
-
 def _read_hermes_notifs(limit: int = 40) -> list[dict[str, Any]]:
     """Hermes (`~/.hermes/state.db`) üzerinden Telegram'a giden doğrudan yanıtları okur (salt okunur)."""
     if not HERMES_STATE_DB.is_file():
@@ -1585,13 +2071,71 @@ def _read_hermes_notifs(limit: int = 40) -> list[dict[str, Any]]:
     return out
 
 
+_TALEP_HEADER_RE = re.compile(
+    r"^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\] Gönderen: (.*?) \(@([^)]*)\) \| (?:Dosya: (.+?) \| )?Talep: ?(.*)$"
+)
+
+
+def _read_eretnabot_inbound(limit: int = 60, scope: str = "mine", user_map: dict[str, int] | None = None) -> list[dict[str, Any]]:
+    """eretnabot'a Telegram'dan YAZILAN mesajları (`telegramtalepler.txt`) okur (salt okunur).
+
+    scope=mine → yalnız hedef kullanıcının (900224672) yazdıkları; scope=all → herkesin yazdıkları."""
+    if not ERETNABOT_TALEP_FILE.is_file():
+        return []
+    if user_map is None:
+        user_map = _load_telegram_user_map()
+    try:
+        size = ERETNABOT_TALEP_FILE.stat().st_size
+        read_bytes = min(size, max(256_000, limit * 4_000))
+        with ERETNABOT_TALEP_FILE.open("rb") as fh:
+            if size > read_bytes:
+                fh.seek(size - read_bytes)
+            raw = fh.read()
+        lines = raw.decode("utf-8", errors="ignore").replace("\r\n", "\n").split("\n")
+    except OSError:
+        return []
+
+    kayitlar: list[list[Any]] = []  # [zaman, ad, kullanıcı, dosya, metin_satırları]
+    for ln in lines:
+        m = _TALEP_HEADER_RE.match(ln)
+        if m:
+            kayitlar.append([m.group(1), m.group(2).strip(), m.group(3).strip(), (m.group(4) or "").strip() or None, [m.group(5)]])
+        elif kayitlar:
+            kayitlar[-1][4].append(ln)  # çok satırlı mesajın devamı
+
+    out: list[dict[str, Any]] = []
+    for t_str, ad, kullanici, dosya, metin in reversed(kayitlar):
+        if scope != "all" and not _is_user_recipient(kullanici, user_map):
+            continue
+        try:
+            ts_val = datetime.strptime(t_str, "%Y-%m-%d %H:%M:%S").timestamp()
+        except ValueError:
+            continue
+        out.append(
+            _make_notif_item(
+                source="eretnabot_gelen",
+                time_str=t_str,
+                ts=ts_val,
+                bot="eretnabot",
+                kind="GELEN",
+                recipient=f"{ad} (@{kullanici}) → eretnabot",
+                text="\n".join(metin).strip(),
+                attachment=dosya,
+                service="eretnabot · yazılan",
+            )
+        )
+        if len(out) >= limit:
+            break
+    return out
+
+
 def _list_notifications(limit: int = 100, scope: str = "mine", bot_filter: str = "") -> dict[str, Any]:
     limit = max(1, min(int(limit or 100), 300))
     user_map = _load_telegram_user_map()
     all_items: list[dict[str, Any]] = []
     all_items.extend(_parse_ajancevaplari_tail(limit=limit, scope=scope, bot_filter="", user_map=user_map))
+    all_items.extend(_read_eretnabot_inbound(limit=min(limit, 60), scope=scope, user_map=user_map))
     if scope != "all":
-        all_items.extend(_read_openclaw_notifs(limit=min(limit, 60)))
         all_items.extend(_read_hermes_notifs(limit=min(limit, 60)))
 
     bots_seen = sorted({it["bot"] for it in all_items if it.get("bot")})
@@ -1730,6 +2274,32 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       margin-bottom: 6px;
       color: var(--text);
     }
+    .prompt-live-dot {
+      display: inline-block;
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: #22c55e;
+      margin-right: 7px;
+      vertical-align: middle;
+      box-shadow: 0 0 0 0 rgba(34, 197, 94, 0.7);
+      animation: promptLivePulseGreen 1.8s infinite;
+    }
+    .prompt-live-dot.error {
+      background: #ef4444;
+      box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.75);
+      animation: promptLivePulseRed 1.4s infinite;
+    }
+    @keyframes promptLivePulseGreen {
+      0% { box-shadow: 0 0 0 0 rgba(34, 197, 94, 0.7); }
+      70% { box-shadow: 0 0 0 6px rgba(34, 197, 94, 0); }
+      100% { box-shadow: 0 0 0 0 rgba(34, 197, 94, 0); }
+    }
+    @keyframes promptLivePulseRed {
+      0% { box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.75); }
+      70% { box-shadow: 0 0 0 6px rgba(239, 68, 68, 0); }
+      100% { box-shadow: 0 0 0 0 rgba(239, 68, 68, 0); }
+    }
     textarea, input[type="text"], input[type="search"], select {
       width: 100%;
       background: var(--bg);
@@ -1744,11 +2314,36 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     textarea:focus, input[type="text"]:focus, input[type="search"]:focus, select:focus {
       border-color: var(--accent);
     }
-    #jobSearch {
-      padding: 7px 10px;
-      font-size: 12.5px;
+    .job-search-wrap {
+      position: relative;
+      width: 100%;
       margin-bottom: 10px;
+    }
+    #jobSearch {
+      padding: 7px 28px 7px 10px;
+      font-size: 12.5px;
       background: var(--panel-alt);
+    }
+    #jobSearch::-webkit-search-cancel-button {
+      -webkit-appearance: none;
+      appearance: none;
+    }
+    #jobSearchClear {
+      position: absolute;
+      right: 6px;
+      top: 50%;
+      transform: translateY(-50%);
+      background: transparent;
+      border: none;
+      color: var(--muted);
+      font-size: 13px;
+      line-height: 1;
+      padding: 2px 5px;
+      cursor: pointer;
+      display: none;
+    }
+    #jobSearchClear:hover {
+      color: var(--text);
     }
     textarea {
       min-height: 220px;
@@ -1781,6 +2376,70 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       user-select: none;
     }
     .chip:hover { color: var(--text); border-color: var(--accent); }
+    .chip.active {
+      background: rgba(88, 166, 255, 0.16);
+      border-color: var(--accent);
+      color: var(--accent);
+      font-weight: 600;
+    }
+    .chip.danger {
+      color: var(--red);
+      border-color: rgba(248, 81, 73, 0.45);
+      background: rgba(248, 81, 73, 0.08);
+    }
+    .chip.danger:hover {
+      background: rgba(248, 81, 73, 0.22);
+      border-color: var(--red);
+      color: #fff;
+    }
+    .btn-danger-sm {
+      background: rgba(248, 81, 73, 0.16);
+      color: var(--red);
+      border: 1px solid rgba(248, 81, 73, 0.55);
+      border-radius: 7px;
+      padding: 4px 11px;
+      font-size: 12.5px;
+      font-weight: 700;
+      font-family: inherit;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      transition: all 0.15s ease;
+    }
+    .btn-danger-sm:hover {
+      background: var(--red);
+      color: #fff;
+      border-color: var(--red);
+    }
+    .btn-danger-sm:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+    .btn-warn-sm {
+      background: rgba(210, 153, 34, 0.14);
+      color: var(--yellow);
+      border: 1px solid rgba(210, 153, 34, 0.5);
+      border-radius: 7px;
+      padding: 4px 11px;
+      font-size: 12.5px;
+      font-weight: 600;
+      font-family: inherit;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      transition: all 0.15s ease;
+    }
+    .btn-warn-sm:hover {
+      background: rgba(248, 81, 73, 0.16);
+      color: var(--red);
+      border-color: rgba(248, 81, 73, 0.55);
+    }
+    .btn-warn-sm:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
     .actions {
       display: flex;
       align-items: center;
@@ -1928,6 +2587,57 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       max-height: 96px;
       overflow-y: auto;
     }
+    .res-attachments {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      align-items: center;
+      margin-bottom: 8px;
+    }
+    .res-att-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 4px 8px;
+      max-width: 100%;
+    }
+    .res-att-chip:hover {
+      border-color: #58a6ff;
+    }
+    .res-att-link {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      color: #58a6ff;
+      text-decoration: none;
+      font-size: 12px;
+      font-weight: 500;
+      word-break: break-all;
+    }
+    .res-att-link:hover {
+      text-decoration: underline;
+    }
+    .res-att-thumb {
+      width: 28px;
+      height: 28px;
+      object-fit: cover;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+    .res-att-dl {
+      color: var(--muted, #8b949e);
+      text-decoration: none;
+      font-size: 12px;
+      padding: 0 2px;
+      flex-shrink: 0;
+    }
+    .res-att-dl:hover {
+      color: #58a6ff;
+    }
     .res-meta {
       display: flex;
       flex-wrap: wrap;
@@ -1946,6 +2656,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       font-size: 12.5px;
       line-height: 1.5;
     }
+    .res-line a { color: #58a6ff; text-decoration: underline; word-break: break-all; }
     .res-line {
       white-space: pre-wrap;
       word-break: break-word;
@@ -2084,6 +2795,65 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       background: rgba(88, 166, 255, 0.16);
       border-color: var(--accent);
     }
+    .res-audios {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      margin-top: 10px;
+    }
+    .res-audio-card {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding: 8px 10px;
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+    }
+    .res-audio-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .res-audio-player {
+      width: 100%;
+      height: 36px;
+      outline: none;
+    }
+    .res-videos {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      margin-top: 10px;
+    }
+    .res-video-card {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding: 10px;
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      transition: border-color 0.15s;
+    }
+    .res-video-card:hover {
+      border-color: var(--accent);
+    }
+    .res-video-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .res-video-player {
+      width: 100%;
+      max-height: 360px;
+      border-radius: 6px;
+      background: #090d11;
+      border: 1px solid rgba(48, 54, 61, 0.7);
+      display: block;
+    }
     .img-lightbox {
       position: fixed;
       inset: 0;
@@ -2165,6 +2935,142 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       background: var(--panel-alt);
       color: var(--text);
       border-color: var(--accent);
+    }
+    /* Cron Takvimi Paneli */
+    .cron-subtabs {
+      display: inline-flex;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .cron-subtab {
+      background: var(--panel-alt);
+      color: var(--muted);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 5px 12px;
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+      font-family: inherit;
+    }
+    .cron-subtab:hover { color: var(--text); border-color: var(--muted); }
+    .cron-subtab.active {
+      background: rgba(88, 166, 255, 0.16);
+      color: var(--text);
+      border-color: var(--accent);
+    }
+    .cron-hours-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(380px, 1fr));
+      gap: 12px;
+    }
+    .cron-hour-card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .cron-hour-card.current {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 1px rgba(88, 166, 255, 0.25);
+    }
+    .cron-hour-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 6px;
+    }
+    .cron-hour-title {
+      font-weight: 700;
+      font-size: 13.5px;
+      color: var(--text);
+    }
+    .cron-item-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .cron-item {
+      display: flex;
+      align-items: flex-start;
+      gap: 9px;
+      padding: 6px 8px;
+      border-radius: 7px;
+      background: var(--panel-alt);
+      font-size: 12.5px;
+      line-height: 1.4;
+    }
+    .cron-time {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-weight: 700;
+      color: var(--accent);
+      white-space: nowrap;
+      font-size: 12px;
+      padding-top: 1px;
+    }
+    .cron-desc {
+      color: var(--text);
+      flex: 1;
+      min-width: 0;
+    }
+    .cron-meta {
+      font-size: 11px;
+      color: var(--muted);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      margin-top: 2px;
+      word-break: break-all;
+    }
+    .cron-jobs-box {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+    .cron-job-pill {
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px 10px;
+      font-size: 12px;
+      color: var(--text);
+    }
+    .cron-job-pill code {
+      color: var(--accent);
+      font-size: 11px;
+      margin-right: 6px;
+    }
+    .fast-toggle {
+      background: rgba(139, 148, 158, 0.12);
+      color: var(--muted);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 6px 12px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-family: inherit;
+      transition: all 0.15s ease;
+    }
+    .fast-toggle:hover {
+      color: var(--text);
+      border-color: var(--muted);
+    }
+    .fast-toggle.on {
+      background: rgba(63, 185, 80, 0.14);
+      color: var(--green);
+      border-color: rgba(63, 185, 80, 0.45);
+    }
+    .fast-toggle.on:hover {
+      background: rgba(63, 185, 80, 0.22);
+      border-color: var(--green);
     }
     .tk-donem, .tk-olcu {
       display: inline-flex;
@@ -2408,6 +3314,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       padding: 12px 14px;
       transition: border-color .15s ease;
     }
+    .nf-card.gelen { border-left: 3px solid var(--purple); }
     .nf-card.unread {
       border-color: rgba(56, 189, 248, 0.55);
       box-shadow: inset 3px 0 0 #38bdf8;
@@ -2483,6 +3390,53 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       cursor: pointer;
       object-fit: cover;
     }
+    .kota-serit {
+      display: flex;
+      align-items: flex-start;
+      gap: 20px;
+      flex-wrap: nowrap;
+      font-size: 12px;
+      color: var(--muted);
+      line-height: 1.3;
+      padding: 4px 0 2px;
+    }
+    .kota-serit .ks-col {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      text-align: left;
+      gap: 4px;
+    }
+    .kota-serit .ks-title {
+      color: var(--text);
+      font-weight: 600;
+      font-size: 12px;
+      white-space: nowrap;
+    }
+    .kota-serit .ks-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      white-space: nowrap;
+    }
+    .kota-serit .tk-pay {
+      width: 120px;
+      height: 8px;
+      margin: 0;
+      background: var(--border);
+      flex-shrink: 0;
+    }
+    .kota-serit .ks-pct {
+      color: var(--text);
+      font-weight: 600;
+      font-size: 12px;
+      white-space: nowrap;
+    }
+    .kota-serit .ks-reset {
+      font-size: 11px;
+      color: var(--muted);
+      white-space: nowrap;
+    }
   </style>
 </head>
 <body>
@@ -2492,12 +3446,15 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         <h1>⚡ JRC Web Konsolu <span class="badge cyan">127.0.0.1</span></h1>
         <div class="sub">Görevleri tarayıcıdan Jev Router &amp; Yönetici (Director) akışına gönderin</div>
       </div>
-      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:nowrap;">
         <div class="nav-tabs" id="mainTabs">
+          <button type="button" id="fastToggle" class="fast-toggle" title="Hızlı: Gemini 4 Neon (Low) · Yavaş: Orchestrator (Carbon) (jrc fast on|off)">🚀 Hızlı · Neon (Low)</button>
           <button type="button" class="nav-tab active" data-tab="console">⚡ Görev Konsolu</button>
-          <button type="button" class="nav-tab" data-tab="tokens">🔥 Token Harcama <span id="tabTokenBadge" class="badge yellow" style="display:none;font-size:11px;padding:1px 6px;"></span></button>
+          <button type="button" class="nav-tab" data-tab="cron">⏰ Cron</button>
+          <button type="button" class="nav-tab" data-tab="tokens">🔥 Token Harcama</button>
           <button type="button" class="nav-tab" data-tab="notifs">🔔 Bildirimler <span id="tabNotifBadge" class="badge cyan" style="display:none;font-size:11px;padding:1px 6px;"></span></button>
         </div>
+        <div id="kotaSerit" class="kota-serit"></div>
         <div id="statusBadge" class="badge">Hazır</div>
       </div>
     </header>
@@ -2508,7 +3465,11 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           <strong style="font-size:14px;">Geçmiş Görevler</strong>
           <button type="button" id="refreshJobsBtn" class="chip">Yenile</button>
         </div>
-        <input type="search" id="jobSearch" placeholder="Görev ara… (metin, emir106, claude, done)" autocomplete="off" />
+        <div class="job-search-wrap">
+          <input type="search" id="jobSearch" placeholder="Görev ara… (metin, emir106, claude, done)" autocomplete="off" spellcheck="false" />
+          <button type="button" id="jobSearchClear" aria-label="Temizle">✕</button>
+        </div>
+        <div id="jobUserFilters" class="chips" style="margin-top:0;margin-bottom:10px;"></div>
         <div id="jobList" class="job-list">
           <div class="sub">Yükleniyor...</div>
         </div>
@@ -2517,25 +3478,19 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       <div class="col-mid">
         <form id="runForm" class="card">
           <div>
-            <label for="task">Görev / Prompt <span class="sub">(Ctrl+Enter ile gönder)</span></label>
-            <textarea id="task" name="task" placeholder="Yapılacak işi yazın (örn. merhaba dünya dosyası oluştur)..." required></textarea>
-          </div>
-
-          <div class="row">
-            <div>
-              <label for="tool">Araç Seçimi</label>
-              <select id="tool" name="tool">
-                <option value="auto">Otomatik (Jev seçer)</option>
-                <option value="claude">Claude Code (claude)</option>
-                <option value="agy">Antigravity (agy)</option>
-              </select>
+            <label for="task"><span id="promptLiveDot" class="prompt-live-dot" title="Sistem aktif"></span>Görev / Prompt <span class="sub">(Ctrl+Enter ile gönder)</span></label>
+            <textarea id="task" name="task" placeholder="Yapılacak işi yazın (örn. merhaba dünya dosyası oluştur)..." spellcheck="false" required></textarea>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:6px;">
+              <button type="button" id="attachBtn" class="secondary">📎 Dosya ekle</button>
+              <input type="file" id="attachInput" multiple style="display:none;" />
+              <span id="attachList" class="sub"></span>
             </div>
           </div>
 
           <div class="actions">
             <label class="check-label">
               <input type="checkbox" id="dryRun" name="dry_run" />
-              Dry-run (yalnızca karar testi, komutu çalıştırma)
+              Dry-run (yalnızca karar testi)
             </label>
             <div style="display:flex;align-items:center;gap:8px;">
               <button type="button" id="cancelBtn" class="secondary" style="display:none;">✖ Vazgeç</button>
@@ -2556,9 +3511,13 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       </div>
 
       <div class="card">
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
           <strong style="font-size:14px;">Karar &amp; Canlı Çıktı</strong>
-          <span id="jobTimer" class="sub"></span>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span id="jobTimer" class="sub"></span>
+            <button type="button" id="stopRunningBtn" class="btn-danger-sm" style="display:none;">⛔ İşlemi DURDUR</button>
+            <button type="button" id="cancelQueuedBtn" class="btn-warn-sm" style="display:none;">⊘ İptal Et</button>
+          </div>
         </div>
 
         <div id="decisionBox" class="decision-box">
@@ -2568,6 +3527,27 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         <pre id="output">Henüz görev başlatılmadı.</pre>
       </div>
     </div>
+
+    <section id="cronPanel" style="display:none;">
+      <div class="card" style="margin-bottom:14px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;padding:12px 16px;">
+        <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
+          <strong style="font-size:15px;">⏰ Cron &amp; Zamanlayıcı Takvimi</strong>
+          <div class="cron-subtabs" id="cronSubTabs">
+            <button type="button" class="cron-subtab active" data-crontab="24h">📅 24 Saatlik Liste</button>
+            <button type="button" class="cron-subtab" data-crontab="1m">⏱️ Her dk (1 Saatlik)</button>
+            <button type="button" class="cron-subtab" data-crontab="5m">⏱️ Her 5 dk (1 Saatlik)</button>
+            <button type="button" class="cron-subtab" data-crontab="10m">⏱️ Her 10 dk (1 Saatlik)</button>
+          </div>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <span class="badge cyan" id="cronSummaryBadge">Yükleniyor...</span>
+          <button type="button" id="cronYenile" class="secondary">↻ Yenile</button>
+        </div>
+      </div>
+      <div id="cronContent">
+        <div class="card sub">Cron takvimi yükleniyor...</div>
+      </div>
+    </section>
 
     <section id="tokenPanel" style="display:none;">
       <div class="card" style="margin-bottom:14px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;padding:12px 16px;">
@@ -2653,8 +3633,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             <button type="button" data-bot="" class="aktif">Tümü</button>
           </div>
           <select id="nfScope" style="width:auto;padding:4px 8px;font-size:12px;">
-            <option value="mine">Bana gelenler</option>
-            <option value="all">Tüm alıcılar (defter)</option>
+            <option value="mine">Bana gelenler + yazdıklarım</option>
+            <option value="all">Tüm alıcılar / yazanlar</option>
           </select>
         </div>
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
@@ -2671,9 +3651,62 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
   <script>
     const JRC_TOKEN = __JRC_TOKEN_JSON__;
-    const JRC_UI_VER = 8;
+    const JRC_UI_VER = 22;
 
     const taskEl = document.getElementById('task');
+    const attachBtn = document.getElementById('attachBtn');
+    const attachInput = document.getElementById('attachInput');
+    const attachListEl = document.getElementById('attachList');
+    let attachedFiles = [];
+    function renderAttachList() {
+      attachListEl.innerHTML = '';
+      attachedFiles.forEach((f, i) => {
+        const chip = document.createElement('span');
+        chip.className = 'chip';
+        chip.textContent = '📎 ' + (f.name || f.saved_name) + ' ✕';
+        chip.style.cursor = 'pointer';
+        chip.title = 'Kaldır';
+        chip.addEventListener('click', () => { attachedFiles.splice(i, 1); renderAttachList(); });
+        attachListEl.appendChild(chip);
+      });
+    }
+    function readFileB64(file) {
+      return new Promise((resolve, reject) => {
+        const r = new FileReader();
+        r.onload = () => resolve(String(r.result).split(',')[1] || '');
+        r.onerror = () => reject(r.error);
+        r.readAsDataURL(file);
+      });
+    }
+    async function uploadFiles(files) {
+      for (const file of files) {
+        attachListEl.textContent = '⏳ Yükleniyor: ' + file.name;
+        try {
+          const b64 = await readFileB64(file);
+          const res = await fetch('/api/upload', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json', 'X-JRC-Token': JRC_TOKEN},
+            body: JSON.stringify({name: file.name, data: b64})
+          });
+          const d = await res.json();
+          if (!res.ok || !d.ok) throw new Error(d.error || res.statusText);
+          attachedFiles.push(d.file);
+        } catch (err) {
+          alert('Dosya yüklenemedi (' + file.name + '): ' + err);
+        }
+      }
+      renderAttachList();
+    }
+    attachBtn.addEventListener('click', () => attachInput.click());
+    attachInput.addEventListener('change', async () => {
+      const fl = Array.from(attachInput.files || []);
+      attachInput.value = '';
+      if (fl.length) await uploadFiles(fl);
+    });
+    taskEl.addEventListener('paste', async (ev) => {
+      const items = Array.from((ev.clipboardData && ev.clipboardData.files) || []);
+      if (items.length) { ev.preventDefault(); await uploadFiles(items); }
+    });
     const toolEl = document.getElementById('tool');
     const dryRunEl = document.getElementById('dryRun');
     const submitBtn = document.getElementById('submitBtn');
@@ -2683,8 +3716,12 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     const decisionGrid = document.getElementById('decisionGrid');
     const statusBadge = document.getElementById('statusBadge');
     const jobTimer = document.getElementById('jobTimer');
+    const stopRunningBtn = document.getElementById('stopRunningBtn');
+    const cancelQueuedBtn = document.getElementById('cancelQueuedBtn');
     const jobListEl = document.getElementById('jobList');
     const jobSearchEl = document.getElementById('jobSearch');
+    const jobSearchClearEl = document.getElementById('jobSearchClear');
+    const jobUserFiltersEl = document.getElementById('jobUserFilters');
     const resultStatusBadge = document.getElementById('resultStatusBadge');
     const resultContent = document.getElementById('resultContent');
 
@@ -2692,6 +3729,11 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     let pollTimer = null;
     let startTimeMs = null;
     let allJobs = [];
+    let selectedJobUser = '__ALL__';
+    try {
+      const savedUser = localStorage.getItem('jrcJobUser');
+      if (savedUser) selectedJobUser = savedUser;
+    } catch (e) {}
 
     function updateCancelVisibility() {
       cancelBtn.style.display = taskEl.value.trim() ? 'inline-flex' : 'none';
@@ -2747,13 +3789,36 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       }
     }
 
-    function setStatus(status, exitCode, queuePos) {
+    function updateJobActionButtons(status) {
+      if (stopRunningBtn) {
+        stopRunningBtn.style.display = (activeJobId && status === 'running') ? 'inline-flex' : 'none';
+        stopRunningBtn.disabled = false;
+        stopRunningBtn.textContent = '⛔ İşlemi DURDUR';
+      }
+      if (cancelQueuedBtn) {
+        cancelQueuedBtn.style.display = (activeJobId && status === 'queued') ? 'inline-flex' : 'none';
+        cancelQueuedBtn.disabled = false;
+        cancelQueuedBtn.textContent = '⊘ İptal Et';
+      }
+    }
+
+    function setStatus(status, exitCode, queuePos, stoppedByUser) {
+      const promptLiveDot = document.getElementById('promptLiveDot');
+      if (promptLiveDot) {
+        if (status === 'error') {
+          promptLiveDot.classList.add('error');
+          promptLiveDot.title = `Hata (kod: ${exitCode ?? 1})`;
+        } else {
+          promptLiveDot.classList.remove('error');
+          promptLiveDot.title = 'Sistem aktif';
+        }
+      }
       if (status === 'queued') {
         statusBadge.className = 'badge purple';
         statusBadge.textContent = queuePos ? `🕒 Sırada (#${queuePos})` : '🕒 Sırada';
       } else if (status === 'cancelled') {
-        statusBadge.className = 'badge';
-        statusBadge.textContent = '⊘ İptal edildi';
+        statusBadge.className = stoppedByUser ? 'badge red' : 'badge';
+        statusBadge.textContent = stoppedByUser ? '⛔ Durduruldu' : '⊘ Sıradan çıkarıldı';
       } else if (status === 'running') {
         statusBadge.className = 'badge yellow';
         statusBadge.textContent = '⏳ Çalışıyor...';
@@ -2778,7 +3843,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       }
       const raw = (data.output || '').trim();
       if (data.status === 'cancelled' && !raw) {
-        return '⊘ Sıradan çıkarıldı (iptal).';
+        return data.stopped_by_user
+          ? '⛔ Kullanıcı tarafından durduruldu.'
+          : '⊘ Sıradan çıkarıldı (iptal).';
       }
       if (data.status === 'running') {
         if (raw.startsWith('⏳')) {
@@ -2803,15 +3870,16 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       const cleanLines = baseText
         .split('\\n')
         .map((ln) => ln.trim())
-        .filter((ln) => ln && !ln.startsWith('🎬 Yönetici') && !ln.startsWith('✓ Ajan oturumu tamamlandı.'));
-      return cleanLines.length ? cleanLines.slice(-8).join('\\n') : '(Özet yok)';
+        .filter((ln) => ln && !ln.startsWith('🎬 Yönetici') && !ln.startsWith('✓ Ajan oturumu tamamlandı.') && !ln.startsWith('🧠 Hafıza Notu') && !/^\\[\\s*KATEGOR(?:İ|I|ILER|İLER)\\s*:/i.test(ln) && !/^(?:🔧|▶|💬)\\s/.test(ln));
+      return cleanLines.length ? cleanLines.slice(-24).join('\\n') : '(Özet yok)';
     }
 
-    function classifyResultLine(line) {
+    function classifyResultLine(line, jobStatus) {
       const t = line.trim();
       if (!t) return 'res-empty';
       if (
         t.includes('✗') ||
+        t.includes('⛔') ||
         /^(traceback\\b|error:|hata:|exception\\b)/i.test(t) ||
         /\\b(traceback|syntaxerror|typeerror|valueerror|runtimeerror)\\b/i.test(t)
       ) {
@@ -2826,23 +3894,87 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       if (t.includes('├─') || t.includes('└─') || t.startsWith('│') || t.startsWith('🎬')) {
         return 'res-muted';
       }
+      if (/^#{1,4}\\s+/.test(t) || t.startsWith('⚡') || t.startsWith('▸') || t.startsWith('📌')) {
+        return 'res-heading';
+      }
+      if (/(0\\s+(js\\s+)?hata|hatasız|hata\\s+(yok|bulunmadı|oluşmadı|çıkmadı|giderildi|düzeltildi|çözüldü|temizlendi|kaldırıldı|alınmadı)|hatalar\\s+(giderildi|düzeltildi|çözüldü)|no\\s+error|0\\s+error|error\\s+(fixed|resolved|cleared))/i.test(t)) {
+        return 'res-green';
+      }
       if (
-        !/(0\\s+(js\\s+)?hata|hatasız|no\\s+error|0\\s+error)/i.test(t) &&
+        jobStatus === 'done' &&
+        /(^|\\s)(başarılı|başarıyla|başarı|tamamlandı|düzeltildi|giderildi|çözüldü|güncellendi|oluşturuldu|eklendi|yapıldı|kaydedildi|uygulandı|doğrulandı|çalışıyor|hazır|aktif)(\\s|:|,|\\.|!|$)/i.test(t)
+      ) {
+        return 'res-green';
+      }
+      if (
+        jobStatus !== 'done' &&
         /(^|\\s)(hata|error|başarısız)(\\s|:|,|\\.|$)/i.test(t)
       ) {
         return 'res-red';
       }
-      if (/(^|\\s)(başarılı|başarı|tamamlandı)(\\s|:|,|\\.|!|$)/i.test(t)) {
+      if (/(^|\\s)(başarılı|başarıyla|başarı|tamamlandı)(\\s|:|,|\\.|!|$)/i.test(t)) {
         return 'res-green';
-      }
-      if (/^#{1,4}\\s+/.test(t) || t.startsWith('⚡')) {
-        return 'res-heading';
       }
       return '';
     }
 
+    function appendLinkified(el, text) {
+      const re = /https?:\\/\\/[^\\s<>"'`)\\]]+/g;
+      let last = 0, m;
+      while ((m = re.exec(text)) !== null) {
+        let url = m[0].replace(/[.,;:!?*]+$/, '');
+        if (m.index > last) el.appendChild(document.createTextNode(text.slice(last, m.index)));
+        const a = document.createElement('a');
+        a.href = url;
+        a.textContent = url;
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+        el.appendChild(a);
+        last = m.index + url.length;
+        re.lastIndex = last;
+      }
+      if (last < text.length) el.appendChild(document.createTextNode(text.slice(last)));
+    }
+
+    function extractTaskAttachments(data) {
+      const out = [];
+      const seen = new Set();
+      if (data && Array.isArray(data.attachments) && data.attachments.length) {
+        for (const a of data.attachments) {
+          if (!a || !a.path) continue;
+          const p = String(a.path).trim();
+          if (!p || seen.has(p)) continue;
+          seen.add(p);
+          const name = String(a.name || p.split('/').pop() || p);
+          const isImg = Boolean(a.is_image) || /\\.(png|jpe?g|webp|gif|heic|heif)$/i.test(p);
+          out.push({ name, path: p, is_image: isImg });
+        }
+        return out;
+      }
+      const taskStr = (data && typeof data.task === 'string') ? data.task : '';
+      const markerIdx = taskStr.indexOf('[Ekli Dosyalar]:');
+      if (markerIdx !== -1) {
+        const tail = taskStr.slice(markerIdx + '[Ekli Dosyalar]:'.length);
+        const lines = tail.split(/\\r?\\n/);
+        for (const ln of lines) {
+          const m = ln.match(/^\\s*-\\s+([^:]+):\\s+(\\/\\S+?)(?:\\s+\\([^)]*\\))?\\s*$/);
+          if (!m) continue;
+          const name = m[1].trim();
+          const p = m[2].trim();
+          if (!p || seen.has(p)) continue;
+          seen.add(p);
+          const isImg = /\\.(png|jpe?g|webp|gif|heic|heif)$/i.test(p);
+          out.push({ name: name || p.split('/').pop() || p, path: p, is_image: isImg });
+        }
+      }
+      return out;
+    }
+
+    let lastRenderedResultKey = null;
+
     function renderResult(data) {
       if (!data) {
+        lastRenderedResultKey = null;
         resultStatusBadge.style.display = 'none';
         const empty = document.createElement('div');
         empty.className = 'sub';
@@ -2850,6 +3982,31 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         resultContent.replaceChildren(empty);
         return;
       }
+
+      const resultText = extractResultText(data);
+      const mediaSource = (typeof data.result_full === 'string' && data.result_full.trim() !== '')
+        ? data.result_full
+        : resultText;
+      const taskAttachments = extractTaskAttachments(data);
+      const attKey = taskAttachments.map(a => a.path).join(',');
+      const renderKey = [
+        data.id || '',
+        data.no || '',
+        data.status || '',
+        data.exit_code ?? '',
+        data.queue_pos ?? '',
+        data.stopped_by_user ? '1' : '0',
+        data.created_at || '',
+        data.started_at || '',
+        data.finished_at || '',
+        attKey,
+        resultText,
+        mediaSource
+      ].join('|');
+      if (renderKey === lastRenderedResultKey && resultContent.childElementCount > 0) {
+        return;
+      }
+      lastRenderedResultKey = renderKey;
 
       resultStatusBadge.style.display = 'inline-flex';
       if (data.status === 'done') {
@@ -2865,8 +4022,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         resultStatusBadge.className = 'badge purple';
         resultStatusBadge.textContent = data.queue_pos ? `🕒 Sırada (#${data.queue_pos})` : '🕒 Sırada';
       } else if (data.status === 'cancelled') {
-        resultStatusBadge.className = 'badge';
-        resultStatusBadge.textContent = '⊘ İptal edildi';
+        resultStatusBadge.className = data.stopped_by_user ? 'badge red' : 'badge';
+        resultStatusBadge.textContent = data.stopped_by_user ? '⛔ Durduruldu' : '⊘ Sıradan çıkarıldı';
       } else {
         resultStatusBadge.className = 'badge';
         resultStatusBadge.textContent = data.status || 'Hazır';
@@ -2885,6 +4042,46 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       taskDiv.appendChild(document.createTextNode((data.dry_run ? '[DRY-RUN] ' : '') + (data.task || '—')));
       frag.appendChild(taskDiv);
 
+      if (taskAttachments.length) {
+        const attDiv = document.createElement('div');
+        attDiv.className = 'res-attachments';
+        for (const a of taskAttachments) {
+          const chip = document.createElement('span');
+          chip.className = 'res-att-chip';
+          const fileUrl = '/api/file?path=' + encodeURIComponent(a.path);
+
+          const link = document.createElement('a');
+          link.className = 'res-att-link';
+          link.href = fileUrl;
+          link.target = '_blank';
+          link.rel = 'noopener noreferrer';
+          link.title = a.path;
+
+          if (a.is_image) {
+            const thumb = document.createElement('img');
+            thumb.className = 'res-att-thumb';
+            thumb.src = '/api/image?path=' + encodeURIComponent(a.path);
+            thumb.alt = a.name;
+            thumb.loading = 'lazy';
+            thumb.addEventListener('error', () => { thumb.remove(); });
+            link.appendChild(thumb);
+          }
+
+          link.appendChild(document.createTextNode('📎 ' + a.name));
+          chip.appendChild(link);
+
+          const dl = document.createElement('a');
+          dl.className = 'res-att-dl';
+          dl.href = fileUrl + '&download=1';
+          dl.title = 'İndir: ' + a.name;
+          dl.textContent = '⬇';
+          chip.appendChild(dl);
+
+          attDiv.appendChild(chip);
+        }
+        frag.appendChild(attDiv);
+      }
+
       const metaDiv = document.createElement('div');
       metaDiv.className = 'res-meta';
       const dec = data.decision;
@@ -2899,6 +4096,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       if (data.created_at) {
         metaBadges.push({ text: `Oluşturma: ${data.created_at}`, cls: '' });
       }
+      if (data.started_at) {
+        metaBadges.push({ text: `Başlama: ${data.started_at}`, cls: '' });
+      }
       if (data.finished_at) {
         metaBadges.push({ text: `Bitiş: ${data.finished_at}`, cls: '' });
       }
@@ -2912,22 +4112,18 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
       const bodyDiv = document.createElement('div');
       bodyDiv.className = 'res-body';
-      const resultText = extractResultText(data);
       const lines = resultText.split('\\n');
       for (const line of lines) {
         const lineEl = document.createElement('div');
-        const cls = classifyResultLine(line);
+        const cls = classifyResultLine(line, data.status);
         lineEl.className = 'res-line' + (cls ? ' ' + cls : '');
         if (cls !== 'res-empty') {
-          lineEl.textContent = line;
+          appendLinkified(lineEl, line);
         }
         bodyDiv.appendChild(lineEl);
       }
       frag.appendChild(bodyDiv);
 
-      const mediaSource = (typeof data.result_full === 'string' && data.result_full.trim() !== '')
-        ? data.result_full
-        : resultText;
       const imgPaths = extractImagePaths(mediaSource);
       if (imgPaths.length) {
         const galleryDiv = document.createElement('div');
@@ -2965,25 +4161,142 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         frag.appendChild(galleryDiv);
       }
 
-      const pdfPaths = extractPdfPaths(mediaSource);
-      if (pdfPaths.length) {
-        const filesDiv = document.createElement('div');
-        filesDiv.className = 'res-files';
-        for (const pdfPath of pdfPaths) {
-          const rowDiv = document.createElement('div');
-          rowDiv.className = 'res-file-row';
-          rowDiv.title = pdfPath;
+      const videoPaths = extractVideoPaths(mediaSource);
+      if (videoPaths.length) {
+        const videosDiv = document.createElement('div');
+        videosDiv.className = 'res-videos';
+        for (const videoPath of videoPaths) {
+          const cardDiv = document.createElement('div');
+          cardDiv.className = 'res-video-card';
+          cardDiv.title = videoPath;
 
-          const fileName = pdfPath.split('/').pop() || pdfPath;
+          const headDiv = document.createElement('div');
+          headDiv.className = 'res-video-head';
+
+          const fileName = videoPath.split('/').pop() || videoPath;
           const nameSpan = document.createElement('span');
           nameSpan.className = 'res-file-name';
-          nameSpan.title = pdfPath;
-          nameSpan.textContent = '📄 ' + fileName;
+          nameSpan.title = videoPath;
+          nameSpan.textContent = '🎬 ' + fileName;
 
           const actionsDiv = document.createElement('div');
           actionsDiv.className = 'res-file-actions';
 
-          const encodedPath = encodeURIComponent(pdfPath);
+          const encodedPath = encodeURIComponent(videoPath);
+          const videoUrl = '/api/file?path=' + encodedPath;
+
+          const openLink = document.createElement('a');
+          openLink.className = 'res-file-btn primary';
+          openLink.target = '_blank';
+          openLink.rel = 'noopener';
+          openLink.href = videoUrl;
+          openLink.textContent = 'Yeni Sekmede Aç';
+
+          const dlLink = document.createElement('a');
+          dlLink.className = 'res-file-btn';
+          dlLink.href = videoUrl + '&download=1';
+          dlLink.setAttribute('download', fileName);
+          dlLink.textContent = 'İndir';
+
+          actionsDiv.appendChild(openLink);
+          actionsDiv.appendChild(dlLink);
+          headDiv.appendChild(nameSpan);
+          headDiv.appendChild(actionsDiv);
+
+          const videoEl = document.createElement('video');
+          videoEl.className = 'res-video-player';
+          videoEl.controls = true;
+          videoEl.preload = 'metadata';
+          videoEl.playsInline = true;
+          videoEl.src = videoUrl;
+          videoEl.addEventListener('error', () => {
+            cardDiv.remove();
+            if (!videosDiv.childElementCount) {
+              videosDiv.remove();
+            }
+          });
+
+          cardDiv.appendChild(headDiv);
+          cardDiv.appendChild(videoEl);
+          videosDiv.appendChild(cardDiv);
+        }
+        frag.appendChild(videosDiv);
+      }
+
+      const audioPaths = extractAudioPaths(mediaSource);
+      if (audioPaths.length) {
+        const audiosDiv = document.createElement('div');
+        audiosDiv.className = 'res-audios';
+        for (const audioPath of audioPaths) {
+          const cardDiv = document.createElement('div');
+          cardDiv.className = 'res-audio-card';
+          cardDiv.title = audioPath;
+
+          const headDiv = document.createElement('div');
+          headDiv.className = 'res-audio-head';
+
+          const fileName = audioPath.split('/').pop() || audioPath;
+          const nameSpan = document.createElement('span');
+          nameSpan.className = 'res-file-name';
+          nameSpan.title = audioPath;
+          nameSpan.textContent = '🎵 ' + fileName;
+
+          const actionsDiv = document.createElement('div');
+          actionsDiv.className = 'res-file-actions';
+
+          const encodedPath = encodeURIComponent(audioPath);
+          const audioUrl = '/api/file?path=' + encodedPath;
+
+          const openLink = document.createElement('a');
+          openLink.className = 'res-file-btn primary';
+          openLink.target = '_blank';
+          openLink.rel = 'noopener';
+          openLink.href = audioUrl;
+          openLink.textContent = 'Aç';
+
+          const dlLink = document.createElement('a');
+          dlLink.className = 'res-file-btn';
+          dlLink.href = audioUrl + '&download=1';
+          dlLink.setAttribute('download', fileName);
+          dlLink.textContent = 'İndir';
+
+          actionsDiv.appendChild(openLink);
+          actionsDiv.appendChild(dlLink);
+          headDiv.appendChild(nameSpan);
+          headDiv.appendChild(actionsDiv);
+
+          const audioEl = document.createElement('audio');
+          audioEl.className = 'res-audio-player';
+          audioEl.controls = true;
+          audioEl.preload = 'metadata';
+          audioEl.src = audioUrl;
+
+          cardDiv.appendChild(headDiv);
+          cardDiv.appendChild(audioEl);
+          audiosDiv.appendChild(cardDiv);
+        }
+        frag.appendChild(audiosDiv);
+      }
+
+      const filePaths = extractFilePaths(mediaSource);
+      if (filePaths.length) {
+        const filesDiv = document.createElement('div');
+        filesDiv.className = 'res-files';
+        for (const filePath of filePaths) {
+          const rowDiv = document.createElement('div');
+          rowDiv.className = 'res-file-row';
+          rowDiv.title = filePath;
+
+          const fileName = filePath.split('/').pop() || filePath;
+          const nameSpan = document.createElement('span');
+          nameSpan.className = 'res-file-name';
+          nameSpan.title = filePath;
+          nameSpan.textContent = getFileIcon(fileName) + ' ' + fileName;
+
+          const actionsDiv = document.createElement('div');
+          actionsDiv.className = 'res-file-actions';
+
+          const encodedPath = encodeURIComponent(filePath);
           const openLink = document.createElement('a');
           openLink.className = 'res-file-btn primary';
           openLink.target = '_blank';
@@ -3009,16 +4322,98 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       resultContent.replaceChildren(frag);
     }
 
+    function normalizeMediaCandidate(raw) {
+      let p = (raw || '').trim();
+      try { p = decodeURIComponent(p); } catch (e) {}
+      if (p.startsWith('~/Desktop/')) {
+        p = '/home/efe/Desktop/' + p.slice('~/Desktop/'.length);
+      } else if (p.startsWith('artifacts/') || p.startsWith('projeler/')) {
+        p = '/home/efe/Desktop/jev/' + p;
+      }
+      return p;
+    }
+
     function extractImagePaths(text) {
       if (!text) return [];
-      const re = /(?:^|[\\s"'`([<=]|file:\\/\\/)(\\/[A-Za-z0-9_][^\\s"'`<>()\\[\\]*?]*\\.(?:png|jpe?g|webp|gif))/gi;
+      const re = /(?:^|[\\s"'`([<=]|file:\\/\\/)((?:\\/[A-Za-z0-9_]|~\\/Desktop\\/|artifacts\\/|projeler\\/)[^\\s"'`<>()\\[\\]*?]*\\.(?:png|jpe?g|webp|gif))/gi;
       const seen = new Set();
       const paths = [];
       let m;
       while ((m = re.exec(text)) !== null) {
-        let p = m[1];
-        try { p = decodeURIComponent(p); } catch (e) {}
-        if (!seen.has(p)) {
+        const p = normalizeMediaCandidate(m[1]);
+        if (p && !seen.has(p)) {
+          seen.add(p);
+          paths.push(p);
+        }
+      }
+      return paths;
+    }
+
+    function extractVideoPaths(text) {
+      if (!text) return [];
+      const re = /(?:^|[\\s"'`([<=]|file:\\/\\/)((?:\\/[A-Za-z0-9_]|~\\/Desktop\\/|artifacts\\/|projeler\\/)[^\\s"'`<>\\[\\]*?\\r\\n]*\\.(?:mp4|webm|mov|mkv|m4v))(?=$|[\\s"'`)\\]>.,;!?])/gi;
+      const seen = new Set();
+      const paths = [];
+      let m;
+      while ((m = re.exec(text)) !== null) {
+        const p = normalizeMediaCandidate(m[1]);
+        if (p && !seen.has(p)) {
+          seen.add(p);
+          paths.push(p);
+        }
+      }
+      const reQuoted = /["'`](\\/[A-Za-z0-9_][^"'`<>\\[\\]*?\\r\\n]*?\\.(?:mp4|webm|mov|mkv|m4v)|(?:~\\/Desktop\\/|artifacts\\/|projeler\\/)[^"'`<>\\[\\]*?\\r\\n]*?\\.(?:mp4|webm|mov|mkv|m4v))["'`]/gi;
+      while ((m = reQuoted.exec(text)) !== null) {
+        const p = normalizeMediaCandidate(m[1]);
+        if (p && !seen.has(p)) {
+          seen.add(p);
+          paths.push(p);
+        }
+      }
+      return paths;
+    }
+
+    function getFileIcon(fileName) {
+      const ext = (fileName.split('.').pop() || '').toLowerCase();
+      if (ext === 'pdf') return '📄';
+      if (['xlsx', 'xls', 'csv', 'tsv', 'ods'].includes(ext)) return '📊';
+      if (['zip', 'tar', 'gz', 'tgz', '7z', 'rar', 'bz2', 'xz', 'apk', 'deb'].includes(ext)) return '📦';
+      if (['doc', 'docx', 'odt', 'rtf', 'txt', 'md', 'srt', 'vtt'].includes(ext)) return '📝';
+      if (['blend', 'glb', 'gltf', 'obj', 'fbx', 'stl', 'svg', 'psd', 'ai', 'eps'].includes(ext)) return '🎨';
+      return '📎';
+    }
+
+    function extractAudioPaths(text) {
+      if (!text) return [];
+      const re = /(?:^|[\\s"'`([<=]|file:\\/\\/)((?:\\/[A-Za-z0-9_]|~\\/Desktop\\/|artifacts\\/|projeler\\/)[^\\s"'`<>()\\[\\]*?]*\\.(?:mp3|wav|ogg|oga|m4a|aac|flac|opus))(?=$|[\\s"'`)\\]>.,;!?])/gi;
+      const seen = new Set();
+      const paths = [];
+      let m;
+      while ((m = re.exec(text)) !== null) {
+        const p = normalizeMediaCandidate(m[1]);
+        if (p && !seen.has(p)) {
+          seen.add(p);
+          paths.push(p);
+        }
+      }
+      return paths;
+    }
+
+    function extractFilePaths(text) {
+      if (!text) return [];
+      const mediaExts = new Set(['png','jpg','jpeg','webp','gif','heic','heif','mp4','webm','mov','mkv','m4v','mp3','wav','ogg','oga','m4a','aac','flac','opus']);
+      const generalExts = new Set(['pdf','docx','doc','xlsx','xls','csv','tsv','pptx','ppt','odt','ods','rtf','txt','md','json','xml','yaml','yml','srt','vtt','html','htm','zip','tar','gz','tgz','7z','rar','bz2','xz','apk','deb','blend','glb','gltf','obj','fbx','stl','svg','psd','ai','eps']);
+      const re = /(?:^|[\\s"'`([<=]|file:\\/\\/)((?:\\/[A-Za-z0-9_]|~\\/Desktop\\/|artifacts\\/|projeler\\/)[^\\s"'`<>()\\[\\]*?]*\\.[A-Za-z0-9]{1,10})(?=$|[\\s"'`)\\]>.,;!?])/gi;
+      const seen = new Set();
+      const paths = [];
+      let m;
+      while ((m = re.exec(text)) !== null) {
+        const p = normalizeMediaCandidate(m[1]);
+        if (!p || seen.has(p)) continue;
+        const ext = (p.split('.').pop() || '').toLowerCase();
+        if (mediaExts.has(ext)) continue;
+        const inArtifacts = p.includes('/artifacts/');
+        if (inArtifacts || generalExts.has(ext)) {
           seen.add(p);
           paths.push(p);
         }
@@ -3027,20 +4422,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     }
 
     function extractPdfPaths(text) {
-      if (!text) return [];
-      const re = /(?:^|[\\s"'`([<=]|file:\\/\\/)(\\/[A-Za-z0-9_][^\\s"'`<>()\\[\\]*?]*\\.pdf)/gi;
-      const seen = new Set();
-      const paths = [];
-      let m;
-      while ((m = re.exec(text)) !== null) {
-        let p = m[1];
-        try { p = decodeURIComponent(p); } catch (e) {}
-        if (!seen.has(p)) {
-          seen.add(p);
-          paths.push(p);
-        }
-      }
-      return paths;
+      return extractFilePaths(text).filter((p) => /\\.pdf$/i.test(p));
     }
 
     let activeLightboxEl = null;
@@ -3108,6 +4490,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         if (activeJobId && jobId !== activeJobId) return;
         if (!data.ok) {
           outputEl.textContent = 'Hata: ' + (data.error || 'İş okunamadı');
+          updateJobActionButtons(null);
           submitBtn.disabled = false;
           return;
         }
@@ -3123,7 +4506,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           outputEl.textContent = data.output || '(Çıktı bekleniyor...)';
         }
         outputEl.scrollTop = outputEl.scrollHeight;
-        setStatus(data.status, data.exit_code, data.queue_pos);
+        setStatus(data.status, data.exit_code, data.queue_pos, data.stopped_by_user);
+        updateJobActionButtons(data.status);
 
         if (startTimeMs && data.status === 'running') {
           const sec = ((Date.now() - startTimeMs) / 1000).toFixed(1);
@@ -3159,13 +4543,120 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       if (jobId === activeJobId) pollJob(jobId);
     }
 
+    async function stopJob(jobId) {
+      if (!jobId) return;
+      if (!confirm('Bu işlem durdurulsun mu?')) return;
+      if (jobId === activeJobId) {
+        if (stopRunningBtn) {
+          stopRunningBtn.disabled = true;
+          stopRunningBtn.textContent = '⏳ Durduruluyor...';
+        }
+        if (cancelQueuedBtn) {
+          cancelQueuedBtn.disabled = true;
+        }
+      }
+      try {
+        await fetch('/api/stop', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-JRC-Token': JRC_TOKEN },
+          body: JSON.stringify({ id: jobId })
+        });
+      } catch (e) {}
+      await loadJobs();
+      if (jobId === activeJobId) await pollJob(jobId);
+    }
+
+    if (stopRunningBtn) {
+      stopRunningBtn.addEventListener('click', () => {
+        if (activeJobId) stopJob(activeJobId);
+      });
+    }
+    if (cancelQueuedBtn) {
+      cancelQueuedBtn.addEventListener('click', () => {
+        if (activeJobId) stopJob(activeJobId);
+      });
+    }
+
+    function getJobUserName(j) {
+      return (j && j.user_name ? String(j.user_name).trim() : '');
+    }
+
+    // kayserimimar.com/render SaaS işleri: otomasyonun etiketlediği işler + elle yazılmış kayserimimar/KM-XXXXXXXX emirleri
+    function isKmJob(j) {
+      if (!j) return false;
+      if (j.etiket === 'kayserimimar') return true;
+      return /kayserimimar|\bKM-[A-Z0-9]{8}\b/i.test(String(j.task || ''));
+    }
+
+    function isSelfJob(j) {
+      return !getJobUserName(j) && (j.user_id === null || j.user_id === undefined);
+    }
+
+    function renderJobUserFilters() {
+      if (!jobUserFiltersEl) return;
+      const counts = new Map();
+      let selfCount = 0;
+      for (const j of allJobs) {
+        if (isSelfJob(j)) {
+          selfCount += 1;
+        } else {
+          const uname = getJobUserName(j) || (j.user_id ? ('UID ' + j.user_id) : '');
+          if (uname) counts.set(uname, (counts.get(uname) || 0) + 1);
+        }
+      }
+
+      const sortedUsers = Array.from(counts.entries()).sort((a, b) => {
+        if (b[1] !== a[1]) return b[1] - a[1];
+        return a[0].localeCompare(b[0], 'tr');
+      });
+
+      const validKeys = new Set(['__ALL__', '__ME__', '__KM__']);
+      for (const [uname] of sortedUsers) validKeys.add(uname);
+      if (!validKeys.has(selectedJobUser)) {
+        selectedJobUser = '__ALL__';
+        try { localStorage.setItem('jrcJobUser', selectedJobUser); } catch (e) {}
+      }
+
+      const kmCount = allJobs.filter(isKmJob).length;
+      const items = [
+        { key: '__ALL__', label: `Tümü (${allJobs.length})` },
+        { key: '__ME__', label: `Ben (${selfCount})` },
+        { key: '__KM__', label: `🏛️ kayserimimar (${kmCount})` },
+      ];
+      for (const [uname, cnt] of sortedUsers) {
+        items.push({ key: uname, label: `${uname} (${cnt})` });
+      }
+
+      jobUserFiltersEl.innerHTML = '';
+      for (const it of items) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'chip' + (selectedJobUser === it.key ? ' active' : '');
+        btn.textContent = it.label;
+        btn.addEventListener('click', () => {
+          selectedJobUser = it.key;
+          try { localStorage.setItem('jrcJobUser', selectedJobUser); } catch (e) {}
+          renderJobUserFilters();
+          renderJobs();
+        });
+        jobUserFiltersEl.appendChild(btn);
+      }
+    }
+
     function renderJobs() {
       if (!allJobs.length) {
         jobListEl.innerHTML = '<div class="sub">Henüz kayıtlı görev yok.</div>';
         return;
       }
+      const byUser = allJobs.filter((j) => {
+        if (selectedJobUser === '__ALL__') return true;
+        if (selectedJobUser === '__ME__') return isSelfJob(j);
+        if (selectedJobUser === '__KM__') return isKmJob(j);
+        const uname = getJobUserName(j) || (j.user_id ? ('UID ' + j.user_id) : '');
+        return uname === selectedJobUser;
+      });
       const q = (jobSearchEl ? jobSearchEl.value : '').trim().toLocaleLowerCase('tr');
-      const filtered = q ? allJobs.filter((j) => {
+      const filtered = q ? byUser.filter((j) => {
         const emir = j.no ? ('emir' + j.no) : '';
         const decTool = j.decision && j.decision.tool ? j.decision.tool : (j.tool || '');
         const decModel = j.decision && j.decision.model ? j.decision.model : '';
@@ -3176,10 +4667,12 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           decModel,
           decModel ? (decTool + ':' + decModel) : '',
           j.status || '',
-          j.created_at || ''
+          j.created_at || '',
+          j.user_name || '',
+          j.etiket || ''
         ].join(' ').toLocaleLowerCase('tr');
         return haystack.includes(q);
-      }) : allJobs;
+      }) : byUser;
 
       if (!filtered.length) {
         jobListEl.innerHTML = '<div class="sub">Eşleşen görev yok.</div>';
@@ -3203,11 +4696,22 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         mDiv.className = 'job-meta';
         const decTag = j.decision ? `${j.decision.tool}:${j.decision.model}` : (j.tool || 'auto');
         const stIcon = j.status === 'done' ? '✓' : (j.status === 'running' ? '⏳'
-          : (j.status === 'queued' ? `🕒 #${j.queue_pos || '?'}` : (j.status === 'cancelled' ? '⊘' : '✗')));
-        mDiv.textContent = `${stIcon} ${decTag} · ${(j.created_at || '').slice(5, 16)}`;
+          : (j.status === 'queued' ? `🕒 #${j.queue_pos || '?'}`
+          : (j.status === 'cancelled' ? (j.stopped_by_user ? '⛔' : '⊘') : '✗')));
+        const uname = getJobUserName(j);
+        const userSuffix = uname ? ` · 👤 ${uname}` : '';
+        mDiv.textContent = `${stIcon} ${decTag} · ${(j.created_at || '').slice(5, 16)}${userSuffix}`;
         div.appendChild(tDiv);
         div.appendChild(mDiv);
-        if (j.status === 'queued') {
+        if (j.status === 'running') {
+          const sBtn = document.createElement('button');
+          sBtn.type = 'button';
+          sBtn.className = 'chip danger';
+          sBtn.textContent = '⛔ Durdur';
+          sBtn.style.marginTop = '4px';
+          sBtn.addEventListener('click', (ev) => { ev.stopPropagation(); stopJob(j.id); });
+          div.appendChild(sBtn);
+        } else if (j.status === 'queued') {
           const cBtn = document.createElement('button');
           cBtn.type = 'button';
           cBtn.className = 'chip';
@@ -3217,17 +4721,6 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           div.appendChild(cBtn);
         }
         div.addEventListener('click', () => {
-          if (j.no) {
-            const tag = 'emir' + j.no;
-            const v = taskEl.value;
-            if (!new RegExp('\\\\b' + tag + '\\\\b', 'i').test(v)) {
-              taskEl.value = v + (v && !/\\s$/.test(v) ? ' ' : '') + tag + ' ';
-            }
-            updateCancelVisibility();
-            taskEl.focus();
-            const len = taskEl.value.length;
-            taskEl.setSelectionRange(len, len);
-          }
           activeJobId = j.id;
           startTimeMs = null;
           pollJob(j.id);
@@ -3238,14 +4731,32 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     }
 
     if (jobSearchEl) {
-      jobSearchEl.addEventListener('input', renderJobs);
+      const syncJobSearchClear = () => {
+        if (jobSearchClearEl) {
+          jobSearchClearEl.style.display = jobSearchEl.value ? 'block' : 'none';
+        }
+      };
+      jobSearchEl.addEventListener('input', () => {
+        syncJobSearchClear();
+        renderJobs();
+      });
       jobSearchEl.addEventListener('keydown', (e) => {
         if (e.key === 'Escape') {
           e.preventDefault();
           jobSearchEl.value = '';
+          syncJobSearchClear();
           renderJobs();
         }
       });
+      if (jobSearchClearEl) {
+        jobSearchClearEl.addEventListener('click', () => {
+          jobSearchEl.value = '';
+          syncJobSearchClear();
+          renderJobs();
+          jobSearchEl.focus();
+        });
+      }
+      syncJobSearchClear();
     }
 
     async function loadJobs() {
@@ -3259,6 +4770,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           return;
         }
         allJobs = data.jobs || [];
+        renderJobUserFilters();
         if (!activeJobId && allJobs[0] && allJobs[0].id) {
           activeJobId = allJobs[0].id;
           pollJob(activeJobId);
@@ -3278,13 +4790,14 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
       submitBtn.disabled = true;
       setStatus('running');
+      updateJobActionButtons(null);
       decisionBox.style.display = 'none';
       outputEl.textContent = 'Görev başlatılıyor...';
       renderResult({
         status: 'running',
         no: null,
         task: task,
-        tool: toolEl.value,
+        tool: toolEl ? toolEl.value : 'agy',
         dry_run: dryRunEl.checked,
         output: '⏳ Görev başlatılıyor...'
       });
@@ -3300,8 +4813,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           },
           body: JSON.stringify({
             task: task,
-            tool: toolEl.value,
-            dry_run: dryRunEl.checked
+            tool: toolEl ? toolEl.value : 'agy',
+            dry_run: dryRunEl.checked,
+            attachments: attachedFiles.map(f => ({name: f.name, path: f.path}))
           })
         });
         const data = await res.json();
@@ -3312,7 +4826,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           renderResult({
             status: 'error',
             task: task,
-            tool: toolEl.value,
+            tool: toolEl ? toolEl.value : 'agy',
             dry_run: dryRunEl.checked,
             exit_code: 1,
             result_output: errMsg
@@ -3321,6 +4835,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           return;
         }
         activeJobId = data.id;
+        attachedFiles = [];
+        renderAttachList();
+        updateJobActionButtons(data.status || 'running');
         submitBtn.disabled = false;
         if (data.no) {
           renderResult({
@@ -3328,7 +4845,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             no: data.no,
             queue_pos: data.queue_pos,
             task: task,
-            tool: toolEl.value,
+            tool: toolEl ? toolEl.value : 'agy',
             dry_run: dryRunEl.checked,
             output: data.status === 'queued'
               ? `🕒 Sırada bekliyor (#${data.queue_pos || '?'}). Önceki görev bitince otomatik başlayacak.`
@@ -3350,7 +4867,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         renderResult({
           status: 'error',
           task: task,
-          tool: toolEl.value,
+          tool: toolEl ? toolEl.value : 'agy',
           dry_run: dryRunEl.checked,
           exit_code: 1,
           result_output: errMsg
@@ -3463,22 +4980,40 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           '</tbody></table>'
         : '<div class="sub">Oturum yok.</div>';
 
-      const q = v.agy_kota;
-      document.getElementById('tkKota').innerHTML = q && (q.gruplar || []).length
-        ? q.gruplar.map(g => `<div style="font-weight:700;font-size:13px;margin:4px 0">${esc(g.ad || '')}</div>` + g.kovalar.map(b => {
-            const kalan = Math.round((b.kalan || 0) * 100);
-            return `<div class="hm-satir"><span>${esc((b.ad || '').replace(' Remaining', '').replace('Weekly Limit', 'Haftalık').replace('Five Hour Limit', '5 saatlik'))}</span><b>%${kalan} kaldı</b></div><div class="tk-pay"><i style="width:${kalan}%;background:${kalan < 20 ? 'var(--red)' : 'var(--green)'}"></i></div>`;
-          }).join('')).join('') + `<small class="sub">ölçüm: ${new Date(q.zaman * 1000).toLocaleString('tr-TR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })} (jrc usage)</small>`
-        : '<div class="sub">Kota ölçümü yok (jrc usage).</div>';
-
-      const cq = v.claude_kota;
       const kotaZaman = ts => new Date(ts * 1000).toLocaleString('tr-TR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+      const kotaSaat = ts => new Date(ts * 1000).toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit' });
       const kalanSure = iso => {
         const ms = new Date(iso) - Date.now();
         if (!(ms > 0)) return 'yenileniyor';
         const g = Math.floor(ms / 864e5), s = Math.floor(ms % 864e5 / 36e5), d = Math.floor(ms % 36e5 / 6e4);
         return g ? `${g}g ${s}s` : s ? `${s}s ${d}dk` : `${d}dk`;
       };
+
+      const q = v.agy_kota;
+      const p5 = v.agy_5s_pencere;
+      const p5Html = p5
+        ? (() => {
+            const yuzde = p5.yaklasik_yuzde != null ? Math.round(p5.yaklasik_yuzde) : null;
+            const bar = yuzde != null ? Math.min(100, Math.max(0, yuzde)) : 0;
+            const renkBar = yuzde != null && yuzde > 80 ? 'var(--red)' : 'var(--accent, #2563eb)';
+            const ref = p5.gecmis_dilim
+              ? `geçmiş ${p5.gecmis_dilim} dilim · ort ${tkSayi(p5.gecmis_ort)} · maks ${tkSayi(p5.gecmis_maks)}`
+              : 'geçmiş dilim verisi yok';
+            return `<div style="border-top:1px solid var(--border);margin-top:8px;padding-top:6px">` +
+              `<div class="hm-satir"><span>5 saatlik (Claude penceresi)</span><b>${yuzde != null ? `yaklaşık %${yuzde}` : 'yaklaşık —'}</b></div>` +
+              `<div class="tk-pay"><i style="width:${bar}%;background:${renkBar}"></i></div>` +
+              `<small class="sub" style="display:block;margin-top:2px">${esc(kotaZaman(p5.basla))} – ${esc(kotaSaat(p5.bitis))} · ${tkSayi(p5.toplam)} token (${tkTam(p5.cagri)} çağrı) · ${esc(ref)}</small>` +
+              `</div>`;
+          })()
+        : `<div style="border-top:1px solid var(--border);margin-top:8px;padding-top:6px"><div class="hm-satir"><span>5 saatlik (Claude penceresi)</span><span class="sub">Claude penceresi yok</span></div></div>`;
+      document.getElementById('tkKota').innerHTML = (q && (q.gruplar || []).length
+        ? q.gruplar.map(g => `<div style="font-weight:700;font-size:13px;margin:4px 0">${esc(g.ad || '')}</div>` + g.kovalar.map(b => {
+            const kalan = Math.round((b.kalan || 0) * 100);
+            return `<div class="hm-satir"><span>${esc((b.ad || '').replace(' Remaining', '').replace('Weekly Limit', 'Haftalık').replace('Five Hour Limit', '5 saatlik'))}</span><b>%${kalan} kaldı</b></div><div class="tk-pay"><i style="width:${kalan}%;background:${kalan < 20 ? 'var(--red)' : 'var(--green)'}"></i></div>`;
+          }).join('')).join('') + `<small class="sub">ölçüm: ${kotaZaman(q.zaman)} (jrc usage)</small>`
+        : '<div class="sub">Kota ölçümü yok (jrc usage).</div>') + p5Html;
+
+      const cq = v.claude_kota;
       document.getElementById('tkClaudeKota').innerHTML = cq && (cq.kovalar || []).length
         ? (cq.plan ? `<div style="font-weight:700;font-size:13px;margin:4px 0">Claude ${esc(String(cq.plan).toUpperCase())}</div>` : '') +
           cq.kovalar.map(b => {
@@ -3495,6 +5030,75 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         "agy'de yalnız token sayacı dönen çağrılar (Telegram ajanı, proxy) görünür; terminalde etkileşimli agy oturumları sayaç vermez.";
     }
 
+    function kotaSeritCiz(v) {
+      const el = document.getElementById('kotaSerit');
+      if (!el) return;
+      const isWeekly = ad => /haftal[ıi]k|weekly|week/i.test(String(ad || ''));
+      const claudeKova = v && v.claude_kota && Array.isArray(v.claude_kota.kovalar)
+        ? (v.claude_kota.kovalar.find(b => b && b.ad === 'Haftalık') || v.claude_kota.kovalar.find(b => isWeekly(b && b.ad)))
+        : null;
+      let agyKova = null;
+      const isAgyTahmini = b => Boolean(b && (b.tahmini || /haftal[ıi]k\\s*\\(tahmini\\)/i.test(String(b.ad || ''))));
+      if (v && v.agy_kota && Array.isArray(v.agy_kota.gruplar)) {
+        for (const g of v.agy_kota.gruplar) {
+          if (g && Array.isArray(g.kovalar)) {
+            const est = g.kovalar.find(isAgyTahmini);
+            if (est) { agyKova = est; break; }
+          }
+        }
+        if (!agyKova) {
+          for (const g of v.agy_kota.gruplar) {
+            if (g && Array.isArray(g.kovalar)) {
+              const hit = g.kovalar.find(b => isWeekly(b && b.ad));
+              if (hit) { agyKova = hit; break; }
+            }
+          }
+        }
+      }
+      const formatReset = raw => {
+        if (raw == null || raw === '') return '';
+        let dt = null;
+        if (typeof raw === 'number' || /^\\d+(\\.\\d+)?$/.test(String(raw).trim())) {
+          const num = Number(raw);
+          if (!isNaN(num)) dt = new Date(num < 1e12 ? num * 1000 : num);
+        } else {
+          dt = new Date(raw);
+        }
+        if (!dt || isNaN(dt.getTime())) return '';
+        const s = dt.toLocaleString('en-US', {
+          timeZone: 'Europe/Istanbul',
+          month: 'short',
+          day: 'numeric',
+          hour: 'numeric',
+          minute: '2-digit'
+        }).replace(/\\s*(AM|PM)$/i, (_, p) => p.toLowerCase());
+        return `Resets ${s} (Europe/Istanbul)`;
+      };
+      const sutun = (etiket, kova) => {
+        if (!kova) {
+          return `<div class="ks-col"><div class="ks-title">${etiket}</div><div class="ks-row"><span class="ks-pct">—</span></div></div>`;
+        }
+        let kalan = null;
+        if (kova.kalan != null && !isNaN(Number(kova.kalan))) {
+          kalan = Math.min(100, Math.max(0, Math.round(Number(kova.kalan) * 100)));
+        } else if (kova.kullanilan != null && !isNaN(Number(kova.kullanilan))) {
+          kalan = Math.min(100, Math.max(0, Math.round(100 - Number(kova.kullanilan))));
+        }
+        if (kalan == null) {
+          return `<div class="ks-col"><div class="ks-title">${etiket}</div><div class="ks-row"><span class="ks-pct">—</span></div></div>`;
+        }
+        const renk = kalan < 20 ? 'var(--red)' : 'var(--green)';
+        const resetTxt = formatReset(kova.sifirlanma);
+        return `<div class="ks-col">`
+          + `<div class="ks-title">${etiket}</div>`
+          + `<div class="ks-row"><span class="tk-pay"><i style="width:${kalan}%;background:${renk}"></i></span><span class="ks-pct">%${kalan} kaldı</span></div>`
+          + `<div class="ks-reset">${resetTxt || '—'}</div>`
+          + `</div>`;
+      };
+      const agyEtiket = isAgyTahmini(agyKova) ? 'AGY Current week (tahmini)' : 'AGY Current week';
+      el.innerHTML = sutun('CLAUDE Current week (all models)', claudeKova) + sutun(agyEtiket, agyKova);
+    }
+
     async function tokenGetir(refresh = false) {
       try {
         const res = await fetch(refresh ? '/api/tokens?refresh=1' : '/api/tokens', {
@@ -3503,16 +5107,12 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         const v = await res.json();
         if (!res.ok || !v.zaman) {
           document.getElementById('tkKpi').innerHTML = '<div class="sub">Token defteri henüz yazılmadı (jrc tokens).</div>';
+          kotaSeritCiz(null);
           return;
         }
         tkVeri = v;
+        kotaSeritCiz(v);
         tokenCiz();
-        const bTop = v.pencereler && v.pencereler.bugun && v.pencereler.bugun.toplam;
-        const badgeEl = document.getElementById('tabTokenBadge');
-        if (bTop && badgeEl) {
-          badgeEl.style.display = 'inline-flex';
-          badgeEl.textContent = `${tkSayi(bTop.toplam)} · ${tkUsd(bTop.usd)}`;
-        }
       } catch (e) {
         document.getElementById('tkKpi').innerHTML = '<div class="sub">Token verisi okunamadı.</div>';
       }
@@ -3612,7 +5212,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         const isUnread = (n.ts || 0) > lastSeen;
         const botCls = nfBotBadgeClass(n.bot);
         const serviceLabel = n.service || n.bot || 'Servis';
-        const kindBadge = n.kind === 'HATA' ? '<span class="badge red">HATA</span>' : '';
+        const kindBadge = n.kind === 'HATA' ? '<span class="badge red">HATA</span>'
+          : (n.kind === 'GELEN' ? '<span class="badge purple">✍️ YAZILAN</span>' : '');
         let attHtml = '';
         if (n.attachment) {
           const encPath = encodeURIComponent(n.attachment);
@@ -3635,8 +5236,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             </div>`;
           }
         }
-        return `<div class="nf-card${isUnread ? ' unread' : ''}">
-          <div class="nf-service${botCls ? ' ' + botCls : ''}">📨 ${nfEsc(serviceLabel)}</div>
+        const gelen = n.kind === 'GELEN';
+        return `<div class="nf-card${isUnread ? ' unread' : ''}${gelen ? ' gelen' : ''}">
+          <div class="nf-service${gelen ? ' purple' : (botCls ? ' ' + botCls : '')}">${gelen ? '✍️' : '📨'} ${nfEsc(serviceLabel)}</div>
           <div class="nf-head">
             <div class="nf-meta">
               ${kindBadge}
@@ -3678,20 +5280,143 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       notifsGetir();
     });
 
+    let cronVeri = null;
+    let cronSubTab = '24h';
+
+    function escCron(s) {
+      return String(s == null ? '' : s)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    function cronCiz() {
+      const box = document.getElementById('cronContent');
+      const badge = document.getElementById('cronSummaryBadge');
+      if (!box) return;
+      if (!cronVeri || !cronVeri.ok) {
+        box.innerHTML = '<div class="card sub">Cron verisi alınamadı.</div>';
+        return;
+      }
+      const sm = cronVeri.summary || {};
+      if (badge) {
+        badge.textContent = `Toplam ${sm.total_jobs || 0} cron · 24s: ${sm.hourly_24h_runs || 0} çalışma · Güncelleme: ${cronVeri.generated_at || ''}`;
+      }
+      document.querySelectorAll('#cronSubTabs .cron-subtab').forEach(b => {
+        b.classList.toggle('active', b.dataset.crontab === cronSubTab);
+      });
+
+      if (cronSubTab === '24h') {
+        const hours = cronVeri.hours_24 || [];
+        if (!hours.length) {
+          box.innerHTML = '<div class="card sub">Önümüzdeki 24 saatte planlı cron işi bulunamadı.</div>';
+          return;
+        }
+        let html = '<div class="cron-hours-grid">';
+        for (const h of hours) {
+          const curCls = h.is_current ? ' current' : '';
+          const curTag = h.is_current ? ' <span class="badge cyan" style="font-size:10.5px;padding:1px 6px;">Şimdi</span>' : '';
+          html += `<div class="cron-hour-card${curCls}">`;
+          html += `<div class="cron-hour-head">`;
+          html += `<div class="cron-hour-title">🕒 ${escCron(h.hour_label)}${curTag}</div>`;
+          html += `<div class="sub" style="font-size:11.5px;">${escCron(h.date_label)} · <strong>${h.count || 0}</strong> iş</div>`;
+          html += `</div>`;
+          if (!h.items || !h.items.length) {
+            html += `<div class="sub" style="font-size:12px;padding:4px 2px;">Bu saatte planlı cron işi yok.</div>`;
+          } else {
+            html += '<div class="cron-item-list">';
+            for (const it of h.items) {
+              const srcTag = it.source === 'systemd' ? ' <span class="badge" style="font-size:10px;padding:0 5px;">systemd</span>' : '';
+              html += `<div class="cron-item">`;
+              html += `<div class="cron-time">${escCron(it.time)}</div>`;
+              html += `<div class="cron-desc">${escCron(it.desc)}${srcTag}<div class="cron-meta">${escCron(it.schedule)}</div></div>`;
+              html += `</div>`;
+            }
+            html += '</div>';
+          }
+          html += `</div>`;
+        }
+        html += '</div>';
+        box.innerHTML = html;
+        return;
+      }
+
+      const ft = (cronVeri.freq_tabs || {})[cronSubTab];
+      if (!ft) {
+        box.innerHTML = '<div class="card sub">Bu aralık için veri yok.</div>';
+        return;
+      }
+      let html = '<div class="card" style="margin-bottom:12px;">';
+      html += `<div style="font-weight:700;font-size:13.5px;margin-bottom:8px;">${escCron(ft.label)} — Aktif İşler (${(ft.jobs || []).length})</div>`;
+      if (!ft.jobs || !ft.jobs.length) {
+        html += '<div class="sub">Bu sıklıkta çalışan cron işi yok.</div>';
+      } else {
+        html += '<div class="cron-jobs-box">';
+        for (const j of ft.jobs) {
+          html += `<div class="cron-job-pill"><code>${escCron(j.schedule)}</code>${escCron(j.desc)}</div>`;
+        }
+        html += '</div>';
+      }
+      html += '</div>';
+
+      const slots = ft.slots || [];
+      if (!slots.length) {
+        html += '<div class="card sub">Önümüzdeki 1 saatte bu aralıkta planlı çalışma yok.</div>';
+      } else {
+        html += '<div class="cron-hours-grid">';
+        for (const sl of slots) {
+          html += `<div class="cron-hour-card">`;
+          html += `<div class="cron-hour-head"><div class="cron-hour-title">⏱️ ${escCron(sl.time)}</div><div class="sub" style="font-size:11.5px;"><strong>${sl.count || 0}</strong> iş</div></div>`;
+          html += '<div class="cron-item-list">';
+          for (const it of sl.items) {
+            html += `<div class="cron-item"><div class="cron-time">${escCron(sl.time)}</div><div class="cron-desc">${escCron(it.desc)}<div class="cron-meta">${escCron(it.schedule)}</div></div></div>`;
+          }
+          html += '</div></div>';
+        }
+        html += '</div>';
+      }
+      box.innerHTML = html;
+    }
+
+    async function cronGetir() {
+      try {
+        const res = await fetch('/api/cron', { headers: { 'X-JRC-Token': JRC_TOKEN } });
+        const v = await res.json();
+        if (!res.ok || !v.ok) return;
+        cronVeri = v;
+        cronCiz();
+      } catch (e) {
+        const box = document.getElementById('cronContent');
+        if (box) box.innerHTML = '<div class="card sub">Cron takvimi yüklenemedi.</div>';
+      }
+    }
+
+    document.getElementById('cronYenile').addEventListener('click', () => cronGetir());
+    document.querySelectorAll('#cronSubTabs .cron-subtab').forEach(b => {
+      b.addEventListener('click', () => {
+        cronSubTab = b.dataset.crontab || '24h';
+        cronCiz();
+      });
+    });
+
     function switchTab(tab, updateHash = true) {
-      const target = (tab === 'tokens' || tab === 'notifs') ? tab : 'console';
+      const valid = ['console', 'cron', 'tokens', 'notifs'];
+      const target = valid.includes(tab) ? tab : 'console';
       document.querySelectorAll('#mainTabs .nav-tab').forEach(b => {
         b.classList.toggle('active', b.dataset.tab === target);
       });
       document.getElementById('consolePanel').style.display = target === 'console' ? '' : 'none';
+      document.getElementById('cronPanel').style.display = target === 'cron' ? 'block' : 'none';
       document.getElementById('tokenPanel').style.display = target === 'tokens' ? 'block' : 'none';
       document.getElementById('notifPanel').style.display = target === 'notifs' ? 'block' : 'none';
       if (updateHash) {
-        const h = target === 'tokens' ? '#tokens' : (target === 'notifs' ? '#notifs' : '');
+        const h = target === 'console' ? '' : ('#' + target);
         if (location.hash !== h) {
           history.replaceState(null, '', location.pathname + h);
         }
       }
+      if (target === 'cron') cronGetir();
       if (target === 'tokens') tokenGetir(false);
       if (target === 'notifs') notifsGetir();
     }
@@ -3702,7 +5427,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
     function syncHashTab() {
       const h = decodeURIComponent(location.hash.replace(/^#\\/?/, '')).toLowerCase();
-      if (h === 'tokens' || h === 'token' || h === 'hermes-token') {
+      if (h === 'cron' || h === 'crons') {
+        switchTab('cron', false);
+      } else if (h === 'tokens' || h === 'token' || h === 'hermes-token') {
         switchTab('tokens', false);
       } else if (h === 'notifs' || h === 'notif' || h === 'bildirimler') {
         switchTab('notifs', false);
@@ -3711,6 +5438,42 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       }
     }
     window.addEventListener('hashchange', syncHashTab);
+
+    let currentFastMode = true;
+    const fastToggleBtn = document.getElementById('fastToggle');
+
+    function renderFastToggle(on) {
+      currentFastMode = Boolean(on);
+      if (!fastToggleBtn) return;
+      fastToggleBtn.classList.toggle('on', currentFastMode);
+      fastToggleBtn.textContent = currentFastMode ? '🚀 Hızlı · Neon (Low)' : '🐢 Yavaş · Orchestrator (Carbon)';
+    }
+
+    async function loadFastMode() {
+      try {
+        const res = await fetch('/api/fast', { headers: { 'X-JRC-Token': JRC_TOKEN } });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data && data.ok) renderFastToggle(data.fast_mode);
+      } catch (e) {}
+    }
+
+    if (fastToggleBtn) {
+      fastToggleBtn.addEventListener('click', async () => {
+        try {
+          const res = await fetch('/api/fast', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-JRC-Token': JRC_TOKEN },
+            body: JSON.stringify({ on: !currentFastMode })
+          });
+          if (!res.ok) return;
+          const data = await res.json();
+          if (data && data.ok) renderFastToggle(data.fast_mode);
+        } catch (e) {}
+      });
+    }
+
+    loadFastMode();
     tokenGetir(false);
     notifsGetir();
     setInterval(() => notifsGetir(), 15000);
@@ -3719,6 +5482,242 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 </body>
 </html>
 """
+
+
+_HERMES_BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+_HERMES_LOGS_DIR = os.path.join(_HERMES_BASE_DIR, "logs")
+_HERMES_BLOG_STATE = os.path.join(_HERMES_LOGS_DIR, "hermes_setenay_blog_state.json")
+_HERMES_SIRALI_STATE = os.path.join(_HERMES_LOGS_DIR, "hermes_sirali_paylasim_state.json")
+_HERMES_YT_STATE = os.path.join(_HERMES_LOGS_DIR, "setenay_youtube_yukleme.json")
+_HERMES_PAGES_FILE = os.path.join(_HERMES_BASE_DIR, "projeler", "odoo", "sosyalmedya_sayfalar.json")
+_TR_GUNLER = ["Pazartesi", "Salı", "Çarşamba", "Perşembe", "Cuma", "Cumartesi", "Pazar"]
+
+
+def _read_json_safe(path: str) -> Any:
+    try:
+        if not os.path.isfile(path):
+            return None
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def _hermes_page_list() -> list[dict[str, str]]:
+    data = _read_json_safe(_HERMES_PAGES_FILE)
+    if not isinstance(data, dict):
+        return []
+    raw = data.get("sayfalar")
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, str]] = []
+    for item in raw:
+        if isinstance(item, dict) and item.get("id"):
+            out.append({
+                "id": str(item.get("id")),
+                "name": str(item.get("ad") or item.get("name") or item.get("id")),
+            })
+    return out
+
+
+def _hermes_blog_data() -> dict[str, Any]:
+    data = _read_json_safe(_HERMES_BLOG_STATE)
+    posts_out: list[dict[str, Any]] = []
+    next_idx = None
+    if isinstance(data, dict):
+        next_idx = data.get("next_index")
+        raw_posts = data.get("posts")
+        if isinstance(raw_posts, list):
+            for p in raw_posts:
+                if not isinstance(p, dict):
+                    continue
+                posts_out.append({
+                    "title": str(p.get("title") or ""),
+                    "date": str(p.get("date") or ""),
+                    "category": str(p.get("category") or ""),
+                    "slug": str(p.get("slug") or ""),
+                    "excerpt": str(p.get("excerpt") or ""),
+                    "product_handle": str(p.get("product_handle") or ""),
+                })
+    posts_out.sort(key=lambda x: x.get("date") or "", reverse=True)
+    return {
+        "ok": True,
+        "count": len(posts_out),
+        "next_index": next_idx,
+        "posts": posts_out,
+        "source": "logs/hermes_setenay_blog_state.json",
+    }
+
+
+def _hermes_sosyal_data() -> dict[str, Any]:
+    pages_map = {p["id"]: p["name"] for p in _hermes_page_list()}
+    items: list[dict[str, Any]] = []
+
+    # Facebook: logs/hermes_sirali_paylasim_state.json -> recent_posts
+    fb_count = 0
+    fb_data = _read_json_safe(_HERMES_SIRALI_STATE)
+    if isinstance(fb_data, dict):
+        recent = fb_data.get("recent_posts")
+        if isinstance(recent, dict):
+            for page_id, plist in recent.items():
+                if not isinstance(plist, list):
+                    continue
+                page_name = pages_map.get(str(page_id), str(page_id))
+                for p in plist:
+                    if not isinstance(p, dict):
+                        continue
+                    fb_count += 1
+                    items.append({
+                        "date": str(p.get("at") or ""),
+                        "topic": str(p.get("topic") or ""),
+                        "platform": "Facebook",
+                        "url": str(p.get("url") or ""),
+                        "page": page_name,
+                        "status": "yayinlandi",
+                    })
+
+    # YouTube: logs/setenay_youtube_yukleme.json
+    yt_count = 0
+    yt_note = ""
+    yt_data = _read_json_safe(_HERMES_YT_STATE)
+    if isinstance(yt_data, dict):
+        yt_note = str(yt_data.get("not") or "")
+        kanal = str(yt_data.get("kanal") or "")
+        yt_mtime = ""
+        try:
+            yt_mtime = datetime.fromtimestamp(os.path.getmtime(_HERMES_YT_STATE)).strftime("%Y-%m-%d %H:%M")
+        except Exception:
+            pass
+        videolar = yt_data.get("videolar")
+        if isinstance(videolar, list):
+            for v in videolar:
+                if not isinstance(v, dict):
+                    continue
+                yt_count += 1
+                items.append({
+                    "date": str(v.get("tarih") or yt_mtime),
+                    "topic": str(v.get("baslik") or v.get("dosya") or ""),
+                    "platform": "YouTube",
+                    "url": str(v.get("youtube_url") or kanal or ""),
+                    "page": "@SetenaysCollection",
+                    "status": str(v.get("durum") or ""),
+                })
+
+    items.sort(key=lambda x: x.get("date") or "", reverse=True)
+    return {
+        "ok": True,
+        "count": len(items),
+        "items": items,
+        "platforms": {
+            "Facebook": {"available": fb_count > 0, "count": fb_count, "note": "" if fb_count else "kayıt yok"},
+            "Instagram": {"available": False, "count": 0, "note": "kayıt yok"},
+            "Gimapp": {"available": False, "count": 0, "note": "kayıt yok"},
+            "YouTube": {"available": yt_count > 0, "count": yt_count, "note": yt_note if yt_count else "kayıt yok"},
+        },
+    }
+
+
+def _hermes_takvim_data() -> dict[str, Any]:
+    from datetime import timedelta as _td
+    now = datetime.now()
+    today = now.date()
+    pages = _hermes_page_list()
+    fb_data = _read_json_safe(_HERMES_SIRALI_STATE)
+    blog_data = _read_json_safe(_HERMES_BLOG_STATE)
+
+    next_index = 0
+    if isinstance(fb_data, dict) and isinstance(fb_data.get("next_index"), int):
+        next_index = fb_data["next_index"]
+
+    pages_map = {p["id"]: p["name"] for p in pages}
+
+    past_by_day: dict[str, list[dict[str, Any]]] = {}
+    if isinstance(fb_data, dict) and isinstance(fb_data.get("recent_posts"), dict):
+        for page_id, plist in fb_data["recent_posts"].items():
+            if not isinstance(plist, list):
+                continue
+            page_name = pages_map.get(str(page_id), str(page_id))
+            for p in plist:
+                if not isinstance(p, dict):
+                    continue
+                at = str(p.get("at") or "")
+                day_key = at[:10]
+                if len(day_key) == 10:
+                    past_by_day.setdefault(day_key, []).append({
+                        "time": at[11:16] if len(at) >= 16 else "",
+                        "platform": "Facebook",
+                        "title": str(p.get("topic") or ""),
+                        "page": page_name,
+                        "url": str(p.get("url") or ""),
+                    })
+
+    if isinstance(blog_data, dict) and isinstance(blog_data.get("posts"), list):
+        for p in blog_data["posts"]:
+            if not isinstance(p, dict):
+                continue
+            day_key = str(p.get("date") or "")[:10]
+            if len(day_key) == 10:
+                past_by_day.setdefault(day_key, []).append({
+                    "time": "10:00",
+                    "platform": "Blog",
+                    "title": str(p.get("title") or ""),
+                    "page": str(p.get("category") or "Blog"),
+                    "url": "",
+                })
+
+    days: list[dict[str, Any]] = []
+    fb_offset = 0
+    for d_idx in range(5):
+        d = today + _td(days=d_idx)
+        day_str = d.strftime("%Y-%m-%d")
+        gun_adi = _TR_GUNLER[d.weekday()]
+        past_list = sorted(past_by_day.get(day_str, []), key=lambda x: x.get("time") or "")
+        planned_list: list[dict[str, Any]] = []
+
+        start_hour = (now.hour + 1) if d_idx == 0 else 0
+        for h in range(start_hour, 24):
+            if pages:
+                pg = pages[(next_index + fb_offset) % len(pages)]
+                pg_label = pg["name"]
+            else:
+                pg_label = f"Sayfa #{next_index + fb_offset}"
+            planned_list.append({
+                "time": f"{h:02d}:00",
+                "platform": "Facebook",
+                "title": f"Sıralı paylaşım · {pg_label}",
+                "page": pg_label,
+            })
+            fb_offset += 1
+
+        if d.weekday() in (1, 4):
+            if d_idx > 0 or now.hour < 10:
+                planned_list.append({
+                    "time": "10:00",
+                    "platform": "Blog",
+                    "title": "Setenay Blog Yazısı (Hermes)",
+                    "page": "Setenay's Collection",
+                })
+                planned_list.sort(key=lambda x: x.get("time") or "")
+
+        days.append({
+            "date": day_str,
+            "label": f"{d.strftime('%d.%m.%Y')} {gun_adi}",
+            "is_today": d_idx == 0,
+            "past": past_list,
+            "planned": planned_list,
+        })
+
+    return {
+        "ok": True,
+        "today": today.strftime("%Y-%m-%d"),
+        "next_index": next_index,
+        "total_pages": len(pages),
+        "cron": [
+            {"schedule": "0 * * * *", "label": "Facebook Sıralı Paylaşım (saat başı 1 sayfa)"},
+            {"schedule": "0 10 * * 2,5", "label": "Setenay Blog Yazısı (Salı & Cuma 10:00)"},
+        ],
+        "days": days,
+    }
 
 
 class JRCWebHandler(BaseHTTPRequestHandler):
@@ -3730,7 +5729,7 @@ class JRCWebHandler(BaseHTTPRequestHandler):
 
     def _send_inline_file(self, real_target: str, mime: str, is_download: bool) -> None:
         try:
-            file_bytes = Path(real_target).read_bytes()
+            file_size = os.path.getsize(real_target)
         except OSError:
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": "Dosya okunamadı."})
             return
@@ -3740,9 +5739,46 @@ class JRCWebHandler(BaseHTTPRequestHandler):
         utf8_name = urllib.parse.quote(orig_name, safe="")
         disp_type = "attachment" if is_download else "inline"
 
-        self.send_response(HTTPStatus.OK)
+        start = 0
+        end = file_size - 1
+        status = HTTPStatus.OK
+        range_hdr = (self.headers.get("Range") or "").strip()
+        if range_hdr and file_size > 0 and not is_download:
+            m_range = re.match(r"^bytes=(\d*)-(\d*)$", range_hdr)
+            if m_range:
+                s_str, e_str = m_range.group(1), m_range.group(2)
+                if s_str == "" and e_str != "":
+                    suffix = int(e_str)
+                    start = max(0, file_size - suffix)
+                    end = file_size - 1
+                    status = HTTPStatus.PARTIAL_CONTENT
+                elif s_str != "":
+                    start = int(s_str)
+                    if e_str != "":
+                        end = min(file_size - 1, int(e_str))
+                    status = HTTPStatus.PARTIAL_CONTENT
+                if start >= file_size or start > end:
+                    self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                    self.send_header("Content-Range", f"bytes */{file_size}")
+                    self.end_headers()
+                    return
+
+        chunk_len = (end - start + 1) if file_size > 0 else 0
+        try:
+            with open(real_target, "rb") as f:
+                if start > 0:
+                    f.seek(start)
+                data_bytes = f.read(chunk_len)
+        except OSError:
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": "Dosya okunamadı."})
+            return
+
+        self.send_response(status)
         self.send_header("Content-Type", mime)
-        self.send_header("Content-Length", str(len(file_bytes)))
+        self.send_header("Accept-Ranges", "bytes")
+        if status == HTTPStatus.PARTIAL_CONTENT:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
+        self.send_header("Content-Length", str(len(data_bytes)))
         self.send_header(
             "Content-Disposition",
             f"{disp_type}; filename=\"{ascii_name}\"; filename*=UTF-8''{utf8_name}",
@@ -3750,7 +5786,10 @@ class JRCWebHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "private, max-age=5")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
-        self.wfile.write(file_bytes)
+        try:
+            self.wfile.write(data_bytes)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def _send_json(self, status: int, payload: dict[str, Any]) -> None:
         raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -3822,6 +5861,10 @@ class JRCWebHandler(BaseHTTPRequestHandler):
             raw_img_path = (qs.get("path", [""])[0] or "").strip()
             if raw_img_path.startswith("file://"):
                 raw_img_path = urllib.parse.unquote(raw_img_path[7:])
+            if raw_img_path.startswith("~/Desktop/"):
+                raw_img_path = "/home/efe/Desktop/" + raw_img_path[len("~/Desktop/"):]
+            elif raw_img_path.startswith(("artifacts/", "projeler/")):
+                raw_img_path = "/home/efe/Desktop/jev/" + raw_img_path
             if not raw_img_path or not raw_img_path.startswith("/"):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Geçersiz görsel yolu."})
                 return
@@ -3870,6 +5913,10 @@ class JRCWebHandler(BaseHTTPRequestHandler):
             raw_file_path = (qs.get("path", [""])[0] or "").strip()
             if raw_file_path.startswith("file://"):
                 raw_file_path = urllib.parse.unquote(raw_file_path[7:])
+            if raw_file_path.startswith("~/Desktop/"):
+                raw_file_path = "/home/efe/Desktop/" + raw_file_path[len("~/Desktop/"):]
+            elif raw_file_path.startswith(("artifacts/", "projeler/")):
+                raw_file_path = "/home/efe/Desktop/jev/" + raw_file_path
             if not raw_file_path or not raw_file_path.startswith("/"):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Geçersiz dosya yolu."})
                 return
@@ -3889,16 +5936,36 @@ class JRCWebHandler(BaseHTTPRequestHandler):
                 return
 
             ext = os.path.splitext(real_target)[1].lower()
-            if ext != ".pdf":
-                self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Yalnızca .pdf uzantısına izin verilir."})
+            base_name = os.path.basename(real_target).lower()
+            if ext in BLOCKED_FILE_EXTS or base_name == ".env" or base_name.startswith(".env."):
+                self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Bu dosya türüne güvenlik nedeniyle erişim engellendi."})
                 return
+            mime = (
+                RESULT_FILE_MIME_TYPES.get(ext)
+                or IMAGE_MIME_TYPES.get(ext)
+                or NOTIF_MIME_TYPES.get(ext)
+                or mimetypes.guess_type(real_target)[0]
+                or "application/octet-stream"
+            )
 
             if not os.path.isfile(real_target):
-                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "PDF dosyası bulunamadı."})
+                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Dosya bulunamadı."})
                 return
 
             is_download = qs.get("download", ["0"])[0] in ("1", "true", "yes")
-            self._send_inline_file(real_target, "application/pdf", is_download)
+            self._send_inline_file(real_target, mime, is_download)
+            return
+
+        if path == "/api/hermes-blog":
+            self._send_json(HTTPStatus.OK, _hermes_blog_data())
+            return
+
+        if path == "/api/hermes-sosyal":
+            self._send_json(HTTPStatus.OK, _hermes_sosyal_data())
+            return
+
+        if path == "/api/hermes-takvim":
+            self._send_json(HTTPStatus.OK, _hermes_takvim_data())
             return
 
         if path == "/api/notifs":
@@ -3924,7 +5991,8 @@ class JRCWebHandler(BaseHTTPRequestHandler):
                 return
 
             real_target = os.path.realpath(raw_file_path)
-            if real_target not in _notif_allowed_attachments():
+            gelen_kok = os.path.realpath(ERETNABOT_GELEN_DIR) + os.sep
+            if real_target not in _notif_allowed_attachments() and not real_target.startswith(gelen_kok):
                 self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Bu dosya bildirim defterinde kayıtlı değil."})
                 return
 
@@ -3938,13 +6006,21 @@ class JRCWebHandler(BaseHTTPRequestHandler):
             self._send_inline_file(real_target, mime, is_download)
             return
 
+        if path == "/api/fast":
+            self._send_json(HTTPStatus.OK, {"ok": True, "fast_mode": jrc_gate.fast_mode()})
+            return
+
+        if path == "/api/cron":
+            self._send_json(HTTPStatus.OK, jrc_cron.build_cron_schedule())
+            return
+
         if path == "/api/jobs":
-            jobs = list_jobs(200)
+            jobs = list_jobs(100)
             pos = _queue_positions()
             for j in jobs:
                 if j.get("id") in pos:
                     j["queue_pos"] = pos[j["id"]]
-            self._send_json(HTTPStatus.OK, {"ok": True, "ui_ver": 8, "jobs": jobs, "queue_len": len(pos)})
+            self._send_json(HTTPStatus.OK, {"ok": True, "ui_ver": 22, "jobs": jobs, "queue_len": len(pos)})
             return
 
         if path == "/api/tokens":
@@ -4015,7 +6091,7 @@ class JRCWebHandler(BaseHTTPRequestHandler):
                 HTTPStatus.OK,
                 {
                     "ok": True,
-                    "ui_ver": 8,
+                    "ui_ver": 22,
                     **meta,
                     "queue_pos": _queue_positions().get(job_id),
                     "output": full_output,
@@ -4031,7 +6107,7 @@ class JRCWebHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
-        if parsed.path not in ("/api/run", "/api/cancel"):
+        if parsed.path not in ("/api/run", "/api/cancel", "/api/stop", "/api/fast", "/api/upload"):
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Uç nokta bulunamadı."})
             return
 
@@ -4039,15 +6115,37 @@ class JRCWebHandler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length") or "0")
         except ValueError:
             length = 0
-        raw_body = self.rfile.read(max(0, min(length, 512_000)))
+        body_limit = MAX_POST_BODY_BYTES if parsed.path == "/api/upload" else 512_000
+        if length > body_limit:
+            self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"ok": False, "error": "İstek gövdesi çok büyük."})
+            return
+        raw_body = self.rfile.read(max(0, length))
         try:
             data = json.loads(raw_body.decode("utf-8") or "{}")
         except ValueError:
             self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Geçersiz JSON gövdesi."})
             return
+        if not isinstance(data, dict):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "JSON gövdesi nesne (object) olmalıdır."})
+            return
 
         if not self._check_auth(body_token=data.get("token")):
             self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Yetkisiz istek (geçersiz web_token)."})
+            return
+
+        if parsed.path == "/api/upload":
+            try:
+                blob = base64.b64decode(str(data.get("data") or ""), validate=False)
+                info = save_uploaded_file(str(data.get("name") or "dosya.bin"), blob)
+            except (ValueError, OSError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, {"ok": True, "file": info})
+            return
+
+        if parsed.path == "/api/fast":
+            new_state = jrc_gate.set_fast_mode(bool(data.get("on")))
+            self._send_json(HTTPStatus.OK, {"ok": True, "fast_mode": new_state})
             return
 
         if parsed.path == "/api/cancel":
@@ -4056,11 +6154,44 @@ class JRCWebHandler(BaseHTTPRequestHandler):
             _kick_queue()
             return
 
+        if parsed.path == "/api/stop":
+            job_id = str(data.get("id") or data.get("job_id") or "").strip()
+            if not job_id:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "İş kimliği (id) gerekli."})
+                return
+            uid_raw = data.get("user_id")
+            stop_uid: int | None = None
+            if uid_raw is not None and uid_raw != "":
+                if isinstance(uid_raw, bool):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Geçersiz user_id."})
+                    return
+                if isinstance(uid_raw, int):
+                    stop_uid = uid_raw
+                elif isinstance(uid_raw, str) and uid_raw.strip().isdigit():
+                    stop_uid = int(uid_raw.strip())
+                else:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Geçersiz user_id."})
+                    return
+            meta = _load_job_meta(job_id)
+            if not meta:
+                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"İş bulunamadı: {job_id}"})
+                return
+            if stop_uid is not None and stop_uid != 2 and meta.get("user_id") != stop_uid:
+                self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Başka kullanıcının görevini durduramazsınız."})
+                return
+            ok, msg = stop_job(job_id)
+            self._send_json(
+                HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST,
+                {"ok": ok, "message": msg, "error": None if ok else msg},
+            )
+            return
+
         uid_raw = data.get("user_id")
         uid = int(uid_raw) if isinstance(uid_raw, int) or (isinstance(uid_raw, str) and uid_raw.isdigit()) else None
         uname = str(data.get("user_name") or "").strip() or None
         ulogin = str(data.get("user_login") or "").strip() or None
         src = str(data.get("source") or "").strip() or None
+        etk = str(data.get("etiket") or "").strip() or None
 
         ok, payload = enqueue_job(
             task=str(data.get("task") or ""),
@@ -4070,6 +6201,8 @@ class JRCWebHandler(BaseHTTPRequestHandler):
             user_name=uname,
             user_login=ulogin,
             source=src,
+            etiket=etk,
+            attachments=data.get("attachments"),
         )
         self._send_json(HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST, payload)
 
