@@ -14,6 +14,7 @@ import argparse
 import base64
 import errno
 import hashlib
+import hmac
 import json
 import mimetypes
 import os
@@ -26,7 +27,9 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 from datetime import datetime
 from http import HTTPStatus
 from http.cookies import SimpleCookie
@@ -92,8 +95,150 @@ def _safe_scan_project_files(cwd: Path) -> dict[str, dict[str, Any]]:
 
 jrc_context.scan_project_files = _safe_scan_project_files
 
-HOST = "127.0.0.1"
+HOST = "0.0.0.0"
 DEFAULT_PORT = 8787
+GEZEGEN_AUTH_FILE = Path("/home/efe/Desktop/jev/projeler/Webler/gezegengrup/data/auth.json")
+LAN_SESSION_COOKIE = "jrc_lan_auth"
+LAN_SESSION_TTL = 30 * 24 * 3600  # 30 gün
+
+
+def _load_gezegengrup_auth() -> dict[str, Any] | None:
+    try:
+        data = json.loads(GEZEGEN_AUTH_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and data.get("hash") and data.get("salt") and data.get("secret"):
+            return data
+    except Exception:
+        pass
+    return None
+
+
+def _verify_gezegengrup_password(password: str) -> bool:
+    if not password:
+        return False
+    auth = _load_gezegengrup_auth()
+    if not auth:
+        return False
+    try:
+        salt = bytes.fromhex(str(auth["salt"]))
+        dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 200_000).hex()
+        return secrets.compare_digest(dk, str(auth["hash"]))
+    except Exception:
+        return False
+
+
+def _make_lan_session_token() -> str | None:
+    auth = _load_gezegengrup_auth()
+    if not auth:
+        return None
+    exp = int(time.time()) + LAN_SESSION_TTL
+    payload = f"jrc_lan|{exp}"
+    sig = hmac.new(bytes.fromhex(str(auth["secret"])), payload.encode("utf-8"), hashlib.sha256).hexdigest()
+    raw = f"{payload}|{sig}".encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _verify_lan_session_token(token: str) -> bool:
+    if not token:
+        return False
+    auth = _load_gezegengrup_auth()
+    if not auth:
+        return False
+    try:
+        pad = "=" * (-len(token) % 4)
+        raw = base64.urlsafe_b64decode((token + pad).encode("ascii")).decode("utf-8")
+        parts = raw.split("|")
+        if len(parts) != 3:
+            return False
+        tag, exp_str, sig = parts
+        if tag != "jrc_lan" or int(exp_str) < int(time.time()):
+            return False
+        payload = f"{tag}|{exp_str}"
+        expected_sig = hmac.new(
+            bytes.fromhex(str(auth["secret"])), payload.encode("utf-8"), hashlib.sha256
+        ).hexdigest()
+        return secrets.compare_digest(sig, expected_sig)
+    except Exception:
+        return False
+
+
+LOGIN_HTML_TEMPLATE = """<!doctype html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>JRC Web Konsolu — Giriş</title>
+  <style>
+    :root { color-scheme: dark; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+      background: #0b0f17; color: #e6edf3; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      padding: 16px;
+    }
+    .card {
+      width: 100%; max-width: 380px; background: #131a26; border: 1px solid #243044;
+      border-radius: 14px; padding: 28px 24px; box-shadow: 0 18px 48px rgba(0,0,0,.45);
+    }
+    h1 { margin: 0 0 6px; font-size: 20px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
+    p { margin: 0 0 20px; font-size: 13px; color: #8b9bb4; line-height: 1.45; }
+    label { display: block; font-size: 12px; color: #9fb0c7; margin-bottom: 6px; }
+    input[type="password"] {
+      width: 100%; padding: 11px 13px; border-radius: 9px; border: 1px solid #2b3952;
+      background: #0c121c; color: #f0f6fc; font-size: 15px; outline: none;
+    }
+    input[type="password"]:focus { border-color: #3b82f6; box-shadow: 0 0 0 3px rgba(59,130,246,.2); }
+    button {
+      margin-top: 14px; width: 100%; padding: 11px 14px; border: 0; border-radius: 9px;
+      background: #2563eb; color: #fff; font-size: 14px; font-weight: 600; cursor: pointer;
+    }
+    button:hover { background: #1d4ed8; }
+    button:disabled { opacity: .6; cursor: wait; }
+    .err { margin-top: 12px; font-size: 13px; color: #f87171; min-height: 18px; }
+  </style>
+</head>
+<body>
+  <form class="card" id="loginForm">
+    <h1>⚡ JRC Web Konsolu</h1>
+    <p>Yerel ağdan erişim için <strong>gezegengrup.com/yonetim</strong> parolanızı girin.</p>
+    <label for="pw">Parola</label>
+    <input id="pw" name="password" type="password" autocomplete="current-password" required autofocus />
+    <button type="submit" id="btn">Giriş Yap</button>
+    <div class="err" id="err"></div>
+  </form>
+  <script>
+    const form = document.getElementById('loginForm');
+    const pw = document.getElementById('pw');
+    const btn = document.getElementById('btn');
+    const err = document.getElementById('err');
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      err.textContent = '';
+      btn.disabled = true;
+      try {
+        const res = await fetch('/api/lan-login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ password: pw.value })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.ok) {
+          location.replace('/');
+        } else {
+          err.textContent = data.error || 'Parola hatalı.';
+          pw.select();
+        }
+      } catch (_) {
+        err.textContent = 'Sunucuya bağlanılamadı.';
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>
+"""
+# UI sürümü: tek kaynak. HTML ve API aynı değeri kullanır (reload döngüsü olmasın).
+UI_VER = 25
 DEFAULT_CWD = os.environ.get("JRC_WEB_CWD") or str(Path(__file__).resolve().parent)
 ODOO_AI_CWD = os.environ.get("ODOO_AI_CWD") or "/home/efe/Desktop/jev/projeler/odoo/addons/eretna_bizimhesap"
 ODOO_ENV_FILE = Path(os.environ.get("ODOO_ENV_FILE") or "/home/efe/Desktop/jev/projeler/odoo/.env")
@@ -1221,7 +1366,7 @@ def _job_detail_payload(job_id: str, offset: int = 0) -> tuple[int, dict[str, An
 
     return int(HTTPStatus.OK), {
         "ok": True,
-        "ui_ver": 22,
+        "ui_ver": UI_VER,
         **meta,
         "queue_pos": _queue_positions().get(job_id),
         "output": full_output,
@@ -1261,7 +1406,7 @@ def _list_jobs_for_user(uid: int | None, limit: int = 100) -> dict[str, Any]:
         else:
             j_copy["summary"] = ""
         filtered.append(j_copy)
-    return {"ok": True, "ui_ver": 22, "jobs": filtered, "queue_len": len(pos)}
+    return {"ok": True, "ui_ver": UI_VER, "jobs": filtered, "queue_len": len(pos)}
 
 
 def _handle_bridge_request(req: dict[str, Any]) -> dict[str, Any]:
@@ -1447,7 +1592,8 @@ def _build_eretna_bwrap_cmd(
 
     bwrap_cmd: list[str] = [
         bwrap_bin,
-        "--unshare-user", "--unshare-pid", "--unshare-uts", "--unshare-ipc", "--die-with-parent",
+        "--unshare-user", "--uid", str(os.getuid()), "--gid", str(os.getgid()),
+        "--unshare-pid", "--unshare-uts", "--unshare-ipc", "--die-with-parent",
     ]
     for sys_dir in ("/usr", "/bin", "/lib", "/lib64", "/etc"):
         if Path(sys_dir).exists():
@@ -1455,6 +1601,13 @@ def _build_eretna_bwrap_cmd(
     resolve_dir = Path("/run/systemd/resolve")
     if resolve_dir.exists():
         bwrap_cmd.extend(["--ro-bind", str(resolve_dir), str(resolve_dir)])
+
+    dbus_sock = Path(f"/run/user/{os.getuid()}/bus")
+    dbus_addr = os.environ.get("DBUS_SESSION_BUS_ADDRESS") or (
+        f"unix:path={dbus_sock}" if dbus_sock.exists() else ""
+    )
+    if dbus_sock.exists():
+        bwrap_cmd.extend(["--ro-bind", str(dbus_sock), str(dbus_sock)])
 
     bwrap_cmd.extend([
         "--dev", "/dev",
@@ -1467,6 +1620,16 @@ def _build_eretna_bwrap_cmd(
     creds_file = home_dir / ".claude" / ".credentials.json"
     if creds_file.exists():
         bwrap_cmd.extend(["--ro-bind", str(creds_file), f"{sandbox_home_mount}/.claude/.credentials.json"])
+
+    gemini_dir = home_dir / ".gemini"
+    if gemini_dir.exists():
+        (sandbox_home / ".gemini").mkdir(parents=True, exist_ok=True)
+        bwrap_cmd.extend(["--bind", str(gemini_dir), f"{sandbox_home_mount}/.gemini"])
+
+    agy_cfg_dir = home_dir / ".config" / "antigravity"
+    if agy_cfg_dir.exists():
+        (sandbox_home / ".config" / "antigravity").mkdir(parents=True, exist_ok=True)
+        bwrap_cmd.extend(["--ro-bind", str(agy_cfg_dir), f"{sandbox_home_mount}/.config/antigravity"])
 
     if ODOO_RPC_SCRIPT.is_file():
         sb_bin_dir = sandbox_home / "bin"
@@ -1499,6 +1662,8 @@ def _build_eretna_bwrap_cmd(
         "--setenv", "PATH", sandbox_path,
         "--chdir", str(addon_cwd),
     ])
+    if dbus_addr:
+        bwrap_cmd.extend(["--setenv", "DBUS_SESSION_BUS_ADDRESS", dbus_addr])
     bwrap_cmd.extend(cmd)
 
     def _cleanup() -> None:
@@ -3508,23 +3673,69 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             <div class="sub">Henüz sonuç yok.</div>
           </div>
         </div>
+
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+            <strong style="font-size:14px;">Karar &amp; Canlı Çıktı</strong>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <span id="jobTimer" class="sub"></span>
+              <button type="button" id="stopRunningBtn" class="btn-danger-sm" style="display:none;">⛔ İşlemi DURDUR</button>
+              <button type="button" id="cancelQueuedBtn" class="btn-warn-sm" style="display:none;">⊘ İptal Et</button>
+            </div>
+          </div>
+
+          <div id="decisionBox" class="decision-box">
+            <div id="decisionGrid" class="decision-grid"></div>
+          </div>
+
+          <pre id="output">Henüz görev başlatılmadı.</pre>
+        </div>
       </div>
 
-      <div class="card">
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
-          <strong style="font-size:14px;">Karar &amp; Canlı Çıktı</strong>
-          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-            <span id="jobTimer" class="sub"></span>
-            <button type="button" id="stopRunningBtn" class="btn-danger-sm" style="display:none;">⛔ İşlemi DURDUR</button>
-            <button type="button" id="cancelQueuedBtn" class="btn-warn-sm" style="display:none;">⊘ İptal Et</button>
+      <div style="display:flex;flex-direction:column;gap:14px;">
+        <div id="voiceChatCard" class="card" style="display:flex;flex-direction:column;min-height:420px;max-height:560px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <strong style="font-size:14px;">🎙️ Sesli Sohbet (Ollama)</strong>
+              <span class="badge" id="ollamaStatusBadge">Kontrol ediliyor...</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <button type="button" id="chatDraftBtn" class="chip" style="padding:4px 10px;font-size:12px;" title="Aktif oturumdaki sohbetten düzenli prompt taslağı oluşturup Görev / Prompt alanına aktar">✨ Prompt Taslağı Oluştur</button>
+              <button type="button" id="chatClearHistoryBtn" class="chip" style="padding:4px 10px;font-size:12px;" title="Mevcut sohbeti geçmişe kaydedip yeni oturum başlat">🗑 Geçmişi Temizle</button>
+            </div>
+          </div>
+          <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding-bottom:8px;margin-bottom:8px;border-bottom:1px solid rgba(255,255,255,0.08);">
+            <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;margin:0;">
+              <input type="checkbox" id="chatTtsToggle" checked style="width:auto;" />
+              🔊 Sesli Yanıt
+            </label>
+            <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;margin:0;">
+              <input type="checkbox" id="chatAutoSendToggle" checked style="width:auto;" />
+              🎤 Otomatik gönder
+            </label>
+          </div>
+          <div id="chatMessages" style="flex:1;overflow-y:auto;display:flex;flex-direction:column;gap:10px;padding:6px 2px;margin-bottom:10px;">
+            <div class="sub" style="padding:8px;">Merhaba! <b>🎙️ Dinlemeyi Başlat</b> butonuna basın; durdurana kadar mikrofon hep açık kalır. <b>Prompt Taslağı Oluştur</b> dediğinizde yalnızca bu oturumdaki konuşmanızdan taslak üretilip <b>Görev / Prompt</b> alanına yazılır.</div>
+          </div>
+          <div style="display:flex;gap:6px;align-items:flex-end;flex-wrap:wrap;">
+            <button type="button" id="chatMicBtn" class="chip" style="padding:8px 12px;font-size:13px;white-space:nowrap;" title="Sürekli dinlemeyi başlat/durdur">🎙️ Dinlemeyi Başlat</button>
+            <textarea id="chatInput" rows="2" placeholder="Konuştuklarınız buraya yazılır veya yazabilirsiniz..." style="flex:1;min-width:140px;min-height:42px;max-height:120px;resize:vertical;"></textarea>
+            <button type="button" id="chatClearInputBtn" class="chip" style="padding:8px 10px;white-space:nowrap;" title="Yazı kutusunu temizle">🧹</button>
+            <button type="button" id="chatSendBtn" class="btn primary" style="padding:8px 14px;white-space:nowrap;">Gönder</button>
+          </div>
+          <div id="chatVoiceHint" class="sub" style="margin-top:6px;font-size:11px;"></div>
+        </div>
+
+        <div id="voiceHistoryCard" class="card" style="display:flex;flex-direction:column;gap:8px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+            <strong style="font-size:13px;">🕘 Sohbet Geçmişi</strong>
+            <span class="badge" id="voiceHistoryCount">0</span>
+          </div>
+          <input type="search" id="voiceHistorySearch" placeholder="Sohbet geçmişinde ara..." style="width:100%;font-size:12px;padding:6px 10px;" />
+          <div id="voiceHistoryList" style="display:flex;flex-direction:column;gap:6px;max-height:300px;overflow-y:auto;">
+            <div class="sub" style="font-size:12px;padding:4px;">Henüz arşivlenmiş sohbet yok. Sohbeti temizlediğinizde burada saklanır.</div>
           </div>
         </div>
-
-        <div id="decisionBox" class="decision-box">
-          <div id="decisionGrid" class="decision-grid"></div>
-        </div>
-
-        <pre id="output">Henüz görev başlatılmadı.</pre>
       </div>
     </div>
 
@@ -3651,7 +3862,17 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
   <script>
     const JRC_TOKEN = __JRC_TOKEN_JSON__;
-    const JRC_UI_VER = 22;
+    const JRC_UI_VER = __JRC_UI_VER__;
+    // Sürüm uyuşmazlığında en fazla 1 kez / 60 sn yenile (sonsuz reload döngüsü koruması).
+    function jrcUiReloadOk(ver) {
+      try {
+        const k = 'jrcUiReload:' + ver;
+        const last = Number(sessionStorage.getItem(k) || 0);
+        if (Date.now() - last < 60000) return false;
+        sessionStorage.setItem(k, String(Date.now()));
+        return true;
+      } catch (e) { return false; }
+    }
 
     const taskEl = document.getElementById('task');
     const attachBtn = document.getElementById('attachBtn');
@@ -4496,7 +4717,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         }
         renderDecision(data.decision, data.dry_run);
         renderResult(data);
-        if (data.ui_ver && data.ui_ver !== JRC_UI_VER) {
+        if (data.ui_ver && data.ui_ver !== JRC_UI_VER && jrcUiReloadOk(data.ui_ver)) {
           location.reload();
           return;
         }
@@ -4765,7 +4986,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           headers: { 'X-JRC-Token': JRC_TOKEN }
         });
         const data = await res.json();
-        if (data.ui_ver && data.ui_ver !== JRC_UI_VER) {
+        if (data.ui_ver && data.ui_ver !== JRC_UI_VER && jrcUiReloadOk(data.ui_ver)) {
           location.reload();
           return;
         }
@@ -4835,6 +5056,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           return;
         }
         activeJobId = data.id;
+        taskEl.value = '';
+        taskEl.dispatchEvent(new Event('input'));
         attachedFiles = [];
         renderAttachList();
         updateJobActionButtons(data.status || 'running');
@@ -5416,6 +5639,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           history.replaceState(null, '', location.pathname + h);
         }
       }
+      if (target === 'console') ollamaStatusGetir();
       if (target === 'cron') cronGetir();
       if (target === 'tokens') tokenGetir(false);
       if (target === 'notifs') notifsGetir();
@@ -5433,11 +5657,999 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         switchTab('tokens', false);
       } else if (h === 'notifs' || h === 'notif' || h === 'bildirimler') {
         switchTab('notifs', false);
-      } else if (h === 'console' || h === '') {
+      } else {
         switchTab('console', false);
       }
     }
     window.addEventListener('hashchange', syncHashTab);
+
+    // --- Yerel Ollama Sesli Sohbet ---
+    const chatMessagesEl = document.getElementById('chatMessages');
+    const chatInputEl = document.getElementById('chatInput');
+    const chatSendBtn = document.getElementById('chatSendBtn');
+    const chatMicBtn = document.getElementById('chatMicBtn');
+    const chatClearBtn = document.getElementById('chatClearBtn');
+    const chatClearHistoryBtn = document.getElementById('chatClearHistoryBtn');
+    const chatClearInputBtn = document.getElementById('chatClearInputBtn');
+    const chatDraftBtn = document.getElementById('chatDraftBtn');
+    const chatDraftBox = document.getElementById('chatDraftBox');
+    const chatToConsoleBtn = document.getElementById('chatToConsoleBtn');
+    const chatDispatchBtn = document.getElementById('chatDispatchBtn');
+    const chatTtsToggle = document.getElementById('chatTtsToggle');
+    const chatAutoSendToggle = document.getElementById('chatAutoSendToggle');
+    const chatVoiceHint = document.getElementById('chatVoiceHint');
+    const ollamaStatusBadge = document.getElementById('ollamaStatusBadge');
+    let chatHistory = [];
+    let chatBusy = false;
+    let chatRecognition = null;
+    let chatListening = false;
+
+    async function ollamaStatusGetir() {
+      if (!ollamaStatusBadge) return;
+      try {
+        const res = await fetch('/api/ollama/status', { headers: { 'X-JRC-Token': JRC_TOKEN } });
+        const data = await res.json();
+        if (data.online) {
+          ollamaStatusBadge.textContent = '✓ Hazır · ' + (data.default_model || 'gemma3:4b');
+          ollamaStatusBadge.className = 'badge green';
+        } else {
+          ollamaStatusBadge.textContent = '✗ Ollama kapalı';
+          ollamaStatusBadge.className = 'badge red';
+        }
+      } catch (_) {
+        ollamaStatusBadge.textContent = '✗ Bağlantı hatası';
+        ollamaStatusBadge.className = 'badge red';
+      }
+    }
+
+    let chatAudioEl = null;
+    let chatTtsPlaying = false;
+    function stopChatAudio() {
+      chatTtsPlaying = false;
+      if (chatAudioEl) {
+        try { chatAudioEl.pause(); chatAudioEl.src = ''; } catch (_) {}
+        chatAudioEl = null;
+      }
+      if ('speechSynthesis' in window) {
+        try { window.speechSynthesis.cancel(); } catch (_) {}
+      }
+    }
+
+    async function speakTurkish(text) {
+      if (!chatTtsToggle || !chatTtsToggle.checked) return;
+      if (!text) return;
+      stopChatAudio();
+      chatTtsPlaying = true;
+      try {
+        const res = await fetch('/api/ollama/tts', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-JRC-Token': JRC_TOKEN },
+          body: JSON.stringify({ text })
+        });
+        if (res.ok) {
+          const blob = await res.blob();
+          const url = URL.createObjectURL(blob);
+          chatAudioEl = new Audio(url);
+          chatAudioEl.onended = () => { chatTtsPlaying = false; URL.revokeObjectURL(url); };
+          chatAudioEl.onerror = () => { chatTtsPlaying = false; URL.revokeObjectURL(url); };
+          await chatAudioEl.play();
+          return;
+        }
+      } catch (_) {}
+      if ('speechSynthesis' in window) {
+        try {
+          const u = new SpeechSynthesisUtterance(text);
+          u.lang = 'tr-TR';
+          u.rate = 1.0;
+          u.onend = () => { chatTtsPlaying = false; };
+          u.onerror = () => { chatTtsPlaying = false; };
+          window.speechSynthesis.speak(u);
+          return;
+        } catch (_) {}
+      }
+      chatTtsPlaying = false;
+    }
+
+    function appendChatBubble(role, text) {
+      const wrap = document.createElement('div');
+      wrap.style.padding = '10px 12px';
+      wrap.style.borderRadius = '10px';
+      wrap.style.maxWidth = '88%';
+      wrap.style.whiteSpace = 'pre-wrap';
+      wrap.style.lineHeight = '1.45';
+      wrap.style.fontSize = '13px';
+      if (role === 'user') {
+        wrap.style.alignSelf = 'flex-end';
+        wrap.style.background = 'rgba(56, 189, 248, 0.16)';
+        wrap.style.border = '1px solid rgba(56, 189, 248, 0.35)';
+      } else {
+        wrap.style.alignSelf = 'flex-start';
+        wrap.style.background = 'rgba(255, 255, 255, 0.05)';
+        wrap.style.border = '1px solid rgba(255, 255, 255, 0.12)';
+      }
+      wrap.textContent = text;
+      chatMessagesEl.appendChild(wrap);
+      chatMessagesEl.scrollTop = chatMessagesEl.scrollHeight;
+      return wrap;
+    }
+
+    async function sendChatMessage() {
+      const text = (chatInputEl.value || '').trim();
+      if (!text || chatBusy) return;
+      chatBusy = true;
+      chatSendBtn.disabled = true;
+      chatInputEl.value = '';
+      chatHistory.push({ role: 'user', content: text });
+      appendChatBubble('user', text);
+      const thinkingEl = appendChatBubble('assistant', '⏳ Düşünüyor...');
+      try {
+        const res = await fetch('/api/ollama/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-JRC-Token': JRC_TOKEN },
+          body: JSON.stringify({ messages: chatHistory, mode: 'chat' })
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          thinkingEl.textContent = '✗ Hata: ' + (data.error || res.statusText);
+        } else {
+          const reply = (data.reply || '').trim();
+          thinkingEl.textContent = reply || '(boş yanıt)';
+          chatHistory.push({ role: 'assistant', content: reply });
+          speakTurkish(reply);
+        }
+      } catch (err) {
+        thinkingEl.textContent = '✗ Bağlantı hatası: ' + err.message;
+      } finally {
+        chatBusy = false;
+        chatSendBtn.disabled = false;
+        chatMessagesEl.scrollTop = chatMessagesEl.scrollHeight;
+      }
+    }
+
+    if (chatSendBtn) chatSendBtn.addEventListener('click', sendChatMessage);
+    if (chatInputEl) {
+      chatInputEl.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && !e.shiftKey) {
+          e.preventDefault();
+          sendChatMessage();
+        }
+      });
+    }
+
+    const voiceHistoryListEl = document.getElementById('voiceHistoryList');
+    const voiceHistorySearchEl = document.getElementById('voiceHistorySearch');
+    const voiceHistoryCountEl = document.getElementById('voiceHistoryCount');
+    const VOICE_HISTORY_KEY = 'jrc_voice_chat_history_v1';
+    let voiceChatSessions = [];
+
+    function loadVoiceHistory() {
+      try {
+        const raw = localStorage.getItem(VOICE_HISTORY_KEY);
+        const parsed = raw ? JSON.parse(raw) : [];
+        voiceChatSessions = Array.isArray(parsed) ? parsed : [];
+      } catch (_) {
+        voiceChatSessions = [];
+      }
+    }
+
+    function saveVoiceHistory() {
+      try {
+        localStorage.setItem(VOICE_HISTORY_KEY, JSON.stringify(voiceChatSessions.slice(0, 100)));
+      } catch (_) {}
+    }
+
+    function formatSessionTime(ts) {
+      try {
+        const d = new Date(ts);
+        const pad = (n) => String(n).padStart(2, '0');
+        return `${pad(d.getDate())}.${pad(d.getMonth() + 1)} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+      } catch (_) {
+        return '';
+      }
+    }
+
+    function renderVoiceHistory() {
+      if (!voiceHistoryListEl) return;
+      const q = (voiceHistorySearchEl && voiceHistorySearchEl.value || '').trim().toLowerCase();
+      const filtered = voiceChatSessions.filter((s) => {
+        if (!q) return true;
+        if ((s.title || '').toLowerCase().includes(q)) return true;
+        return (s.messages || []).some((m) => (m.content || '').toLowerCase().includes(q));
+      });
+      if (voiceHistoryCountEl) {
+        voiceHistoryCountEl.textContent = q ? `${filtered.length}/${voiceChatSessions.length}` : String(voiceChatSessions.length);
+      }
+      voiceHistoryListEl.innerHTML = '';
+      if (!filtered.length) {
+        const empty = document.createElement('div');
+        empty.className = 'sub';
+        empty.style.fontSize = '12px';
+        empty.style.padding = '4px';
+        empty.textContent = q ? 'Aramayla eşleşen sohbet bulunamadı.' : 'Henüz arşivlenmiş sohbet yok. Sohbeti temizlediğinizde burada saklanır.';
+        voiceHistoryListEl.appendChild(empty);
+        return;
+      }
+      for (const sess of filtered) {
+        const item = document.createElement('div');
+        item.style.border = '1px solid rgba(255,255,255,0.1)';
+        item.style.borderRadius = '8px';
+        item.style.padding = '8px 10px';
+        item.style.background = 'rgba(255,255,255,0.03)';
+
+        const header = document.createElement('div');
+        header.style.display = 'flex';
+        header.style.justifyContent = 'space-between';
+        header.style.alignItems = 'center';
+        header.style.gap = '8px';
+        header.style.cursor = 'pointer';
+
+        const titleWrap = document.createElement('div');
+        titleWrap.style.minWidth = '0';
+        titleWrap.style.flex = '1';
+
+        const titleEl = document.createElement('div');
+        titleEl.style.fontSize = '12px';
+        titleEl.style.fontWeight = '600';
+        titleEl.style.whiteSpace = 'nowrap';
+        titleEl.style.overflow = 'hidden';
+        titleEl.style.textOverflow = 'ellipsis';
+        titleEl.textContent = sess.title || '(Başlıksız sohbet)';
+
+        const metaEl = document.createElement('div');
+        metaEl.className = 'sub';
+        metaEl.style.fontSize = '11px';
+        const userCount = (sess.messages || []).filter((m) => m.role === 'user').length;
+        metaEl.textContent = `${formatSessionTime(sess.ts)} · ${userCount} mesaj`;
+
+        titleWrap.appendChild(titleEl);
+        titleWrap.appendChild(metaEl);
+
+        const toggleIcon = document.createElement('span');
+        toggleIcon.className = 'sub';
+        toggleIcon.style.fontSize = '11px';
+        toggleIcon.textContent = '▾';
+
+        header.appendChild(titleWrap);
+        header.appendChild(toggleIcon);
+
+        const body = document.createElement('div');
+        body.style.display = 'none';
+        body.style.marginTop = '8px';
+        body.style.paddingTop = '8px';
+        body.style.borderTop = '1px solid rgba(255,255,255,0.08)';
+        body.style.flexDirection = 'column';
+        body.style.gap = '6px';
+
+        for (const m of (sess.messages || [])) {
+          const line = document.createElement('div');
+          line.style.fontSize = '12px';
+          line.style.lineHeight = '1.4';
+          line.style.whiteSpace = 'pre-wrap';
+          line.style.padding = '5px 8px';
+          line.style.borderRadius = '6px';
+          line.style.background = m.role === 'user' ? 'rgba(56, 189, 248, 0.12)' : 'rgba(255,255,255,0.04)';
+          line.textContent = (m.role === 'user' ? 'Siz: ' : 'Emel: ') + (m.content || '');
+          body.appendChild(line);
+        }
+
+        const actions = document.createElement('div');
+        actions.style.display = 'flex';
+        actions.style.gap = '6px';
+        actions.style.marginTop = '4px';
+
+        const loadBtn = document.createElement('button');
+        loadBtn.type = 'button';
+        loadBtn.className = 'chip';
+        loadBtn.style.fontSize = '11px';
+        loadBtn.style.padding = '3px 8px';
+        loadBtn.textContent = '↩️ Oturuma Yükle';
+        loadBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          if (chatHistory.some((m) => m.role === 'user')) {
+            archiveCurrentChatSession();
+          }
+          chatHistory = (sess.messages || []).map((m) => ({ role: m.role, content: m.content }));
+          chatMessagesEl.innerHTML = '';
+          for (const m of chatHistory) {
+            appendChatBubble(m.role, m.content);
+          }
+          if (chatVoiceHint) chatVoiceHint.textContent = '✓ Eski sohbet oturumu yüklendi.';
+        });
+
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'chip';
+        delBtn.style.fontSize = '11px';
+        delBtn.style.padding = '3px 8px';
+        delBtn.textContent = '🗑 Sil';
+        delBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          voiceChatSessions = voiceChatSessions.filter((x) => x.id !== sess.id);
+          saveVoiceHistory();
+          renderVoiceHistory();
+        });
+
+        actions.appendChild(loadBtn);
+        actions.appendChild(delBtn);
+        body.appendChild(actions);
+
+        header.addEventListener('click', () => {
+          const open = body.style.display === 'flex';
+          body.style.display = open ? 'none' : 'flex';
+          toggleIcon.textContent = open ? '▾' : '▴';
+        });
+
+        item.appendChild(header);
+        item.appendChild(body);
+        voiceHistoryListEl.appendChild(item);
+      }
+    }
+
+    function archiveCurrentChatSession() {
+      const userMsgs = chatHistory.filter((m) => m.role === 'user' && (m.content || '').trim());
+      if (!userMsgs.length) return false;
+      const firstUser = userMsgs[0].content.trim();
+      const title = firstUser.length > 72 ? firstUser.slice(0, 72) + '…' : firstUser;
+      const sess = {
+        id: 'vs_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
+        ts: Date.now(),
+        title,
+        messages: chatHistory.map((m) => ({ role: m.role, content: m.content }))
+      };
+      voiceChatSessions.unshift(sess);
+      if (voiceChatSessions.length > 100) voiceChatSessions = voiceChatSessions.slice(0, 100);
+      saveVoiceHistory();
+      renderVoiceHistory();
+      return true;
+    }
+
+    if (voiceHistorySearchEl) {
+      voiceHistorySearchEl.addEventListener('input', renderVoiceHistory);
+    }
+    loadVoiceHistory();
+    renderVoiceHistory();
+
+    function clearChatInteractions() {
+      const archived = archiveCurrentChatSession();
+      chatHistory = [];
+      chatMessagesEl.innerHTML = archived
+        ? '<div class="sub" style="padding:8px;">Sohbet geçmişe kaydedildi ve temizlendi. Yeni oturuma başlayabilirsiniz.</div>'
+        : '<div class="sub" style="padding:8px;">Yeni sohbet oturumu hazır. Konuşmaya başlayabilirsiniz.</div>';
+      if (chatInputEl) chatInputEl.value = '';
+      if (chatDraftBox) chatDraftBox.value = '';
+      if (chatVoiceHint && !chatListening) chatVoiceHint.textContent = archived ? '✓ Sohbet geçmişe eklendi.' : '';
+      stopChatAudio();
+    }
+
+    if (chatClearBtn) {
+      chatClearBtn.addEventListener('click', clearChatInteractions);
+    }
+    if (chatClearHistoryBtn) {
+      chatClearHistoryBtn.addEventListener('click', clearChatInteractions);
+    }
+
+    if (chatClearInputBtn) {
+      chatClearInputBtn.addEventListener('click', () => {
+        if (chatInputEl) {
+          chatInputEl.value = '';
+          chatInputEl.focus();
+        }
+      });
+    }
+
+    async function generateChatDraft() {
+      if (!chatHistory.length || chatBusy) return '';
+      chatBusy = true;
+      if (chatDraftBtn) chatDraftBtn.disabled = true;
+      if (chatVoiceHint) chatVoiceHint.textContent = '⏳ Sohbetten düzenli JRC emri hazırlanıyor...';
+      try {
+        const res = await fetch('/api/ollama/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-JRC-Token': JRC_TOKEN },
+          body: JSON.stringify({ messages: chatHistory, mode: 'draft' })
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          if (chatVoiceHint) chatVoiceHint.textContent = '✗ Hata: ' + (data.error || res.statusText);
+          return '';
+        }
+        const reply = (data.reply || '').trim();
+        if (reply && taskEl) {
+          taskEl.value = reply;
+          taskEl.dispatchEvent(new Event('input'));
+          taskEl.focus();
+          taskEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          clearChatInteractions();
+          if (chatVoiceHint) chatVoiceHint.textContent = '✓ Prompt taslağı Görev / Prompt alanına aktarıldı ve sohbet temizlendi.';
+        }
+        return reply;
+      } catch (err) {
+        if (chatVoiceHint) chatVoiceHint.textContent = '✗ Bağlantı hatası: ' + err.message;
+        return '';
+      } finally {
+        chatBusy = false;
+        if (chatDraftBtn) chatDraftBtn.disabled = false;
+      }
+    }
+
+    if (chatDraftBtn) {
+      chatDraftBtn.addEventListener('click', async () => {
+        if (!chatHistory.length) {
+          const typed = (chatInputEl && chatInputEl.value || '').trim();
+          if (typed && taskEl) {
+            taskEl.value = typed;
+            taskEl.dispatchEvent(new Event('input'));
+            taskEl.focus();
+            if (chatVoiceHint) chatVoiceHint.textContent = '✓ Yazı Görev / Prompt alanına aktarıldı.';
+            return;
+          }
+          if (chatVoiceHint) chatVoiceHint.textContent = '⚠️ Taslak oluşturmak için önce sohbet edin.';
+          return;
+        }
+        await generateChatDraft();
+      });
+    }
+
+    if (chatMicBtn) {
+      let chatAudioCtx = null;
+      let chatMediaStream = null;
+      let chatSourceNode = null;
+      let chatProcessorNode = null;
+      let chatSilentGain = null;
+      let chatSampleRate = 48000;
+
+      // Sürekli dinleme (VAD) durum değişkenleri
+      const VAD_SPEECH_RMS = 0.015;
+      const VAD_SILENCE_MS = 1200;
+      const VAD_MIN_SPEECH_MS = 350;
+      const VAD_MAX_SEGMENT_MS = 18000;
+      const PRE_ROLL_MAX_CHUNKS = 5;
+
+      let preRollChunks = [];
+      let speechChunks = [];
+      let speechPeak = 0;
+      let isSpeaking = false;
+      let speechStartMs = 0;
+      let lastVoiceMs = 0;
+      let sttQueue = [];
+      let sttProcessing = false;
+
+      function encodeWav16k(chunks, inputRate) {
+        let totalLen = 0;
+        for (const c of chunks) totalLen += c.length;
+        if (!totalLen) return null;
+        const merged = new Float32Array(totalLen);
+        let offset = 0;
+        for (const c of chunks) {
+          merged.set(c, offset);
+          offset += c.length;
+        }
+        const targetRate = 16000;
+        let samples = merged;
+        if (inputRate && inputRate !== targetRate) {
+          const ratio = inputRate / targetRate;
+          const outLen = Math.max(1, Math.round(merged.length / ratio));
+          samples = new Float32Array(outLen);
+          for (let i = 0; i < outLen; i++) {
+            const pos = i * ratio;
+            const idx = Math.floor(pos);
+            const frac = pos - idx;
+            const s0 = merged[idx] || 0;
+            const s1 = merged[Math.min(idx + 1, merged.length - 1)] || 0;
+            samples[i] = s0 + (s1 - s0) * frac;
+          }
+        }
+        const dataBytes = samples.length * 2;
+        const buf = new ArrayBuffer(44 + dataBytes);
+        const view = new DataView(buf);
+        const writeStr = (off, s) => { for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i)); };
+        writeStr(0, 'RIFF');
+        view.setUint32(4, 36 + dataBytes, true);
+        writeStr(8, 'WAVE');
+        writeStr(12, 'fmt ');
+        view.setUint32(16, 16, true);
+        view.setUint16(20, 1, true);
+        view.setUint16(22, 1, true);
+        view.setUint32(24, targetRate, true);
+        view.setUint32(28, targetRate * 2, true);
+        view.setUint16(32, 2, true);
+        view.setUint16(34, 16, true);
+        writeStr(36, 'data');
+        view.setUint32(40, dataBytes, true);
+        let pos = 44;
+        for (let i = 0; i < samples.length; i++) {
+          const s = Math.max(-1, Math.min(1, samples[i]));
+          view.setInt16(pos, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+          pos += 2;
+        }
+        return new Blob([buf], { type: 'audio/wav' });
+      }
+
+      async function blobToBase64(blob) {
+        return new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onloadend = () => {
+            const res = String(reader.result || '');
+            const idx = res.indexOf(',');
+            resolve(idx >= 0 ? res.slice(idx + 1) : res);
+          };
+          reader.onerror = () => reject(new Error('Ses verisi okunamadı.'));
+          reader.readAsDataURL(blob);
+        });
+      }
+
+      function setListeningUi(on) {
+        if (on) {
+          chatMicBtn.textContent = '⏹ Dinlemeyi Durdur';
+          chatMicBtn.style.background = 'rgba(239, 68, 68, 0.22)';
+          chatMicBtn.style.borderColor = 'rgba(239, 68, 68, 0.55)';
+          chatVoiceHint.textContent = '🎙️ Mikrofon sürekli açık — konuşun, konuştuklarınız ekrana yazılacak.';
+        } else {
+          chatMicBtn.textContent = '🎙️ Dinlemeyi Başlat';
+          chatMicBtn.style.background = '';
+          chatMicBtn.style.borderColor = '';
+        }
+      }
+
+      function cleanupRecorder() {
+        try { if (chatProcessorNode) chatProcessorNode.disconnect(); } catch (_) {}
+        try { if (chatSourceNode) chatSourceNode.disconnect(); } catch (_) {}
+        try { if (chatSilentGain) chatSilentGain.disconnect(); } catch (_) {}
+        chatProcessorNode = null;
+        chatSourceNode = null;
+        chatSilentGain = null;
+        if (chatMediaStream) {
+          chatMediaStream.getTracks().forEach((t) => { try { t.stop(); } catch (_) {} });
+          chatMediaStream = null;
+        }
+        if (chatAudioCtx) {
+          try { chatAudioCtx.close(); } catch (_) {}
+          chatAudioCtx = null;
+        }
+        preRollChunks = [];
+        speechChunks = [];
+        speechPeak = 0;
+        isSpeaking = false;
+      }
+
+      function enqueueSpeechSegment(chunks, rate, peak) {
+        if (!chunks || !chunks.length || peak < 0.005) return;
+        sttQueue.push({ chunks, rate });
+        processSttQueue();
+      }
+
+      function normalizeVoiceCmd(text) {
+        return String(text || '')
+          .toLocaleLowerCase('tr-TR')
+          .replace(/ç/g, 'c')
+          .replace(/ğ/g, 'g')
+          .replace(/ı/g, 'i')
+          .replace(/ö/g, 'o')
+          .replace(/ş/g, 's')
+          .replace(/ü/g, 'u')
+          .replace(/[^\\w\\s]/g, ' ')
+          .replace(/\\s+/g, ' ')
+          .trim();
+      }
+
+      function voiceLevenshtein(a, b) {
+        if (a === b) return 0;
+        const m = a.length, n = b.length;
+        if (!m) return n;
+        if (!n) return m;
+        let prev = new Array(n + 1);
+        let curr = new Array(n + 1);
+        for (let j = 0; j <= n; j++) prev[j] = j;
+        for (let i = 1; i <= m; i++) {
+          curr[0] = i;
+          const ca = a.charCodeAt(i - 1);
+          for (let j = 1; j <= n; j++) {
+            const cost = ca === b.charCodeAt(j - 1) ? 0 : 1;
+            curr[j] = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+          }
+          const tmp = prev; prev = curr; curr = tmp;
+        }
+        return prev[n];
+      }
+
+      function voiceSimilarity(a, b) {
+        if (!a || !b) return 0;
+        const maxLen = Math.max(a.length, b.length);
+        if (!maxLen) return 1;
+        return 1 - (voiceLevenshtein(a, b) / maxLen);
+      }
+
+      function detectVoiceCommand(norm) {
+        if (!norm) return null;
+        const core = norm
+          .replace(/^(?:lutfen|simdi|hadi|bana|bir|tum|butun|hepsini)\\s+/g, '')
+          .replace(/\\s+(?:lutfen|simdi|hadi)$/g, '')
+          .trim();
+        if (!core) return null;
+
+        if (/^(?:(?:jrc\\s+)?(?:emir|prompt\\w*|promt\\w*|pront\\w*|pronto|fronto|ponto|puntu)\\s+tasla\\w*|tasla\\w*)\\s+(?:olustur\\w*|hazirla\\w*|yap\\w*|cikar\\w*|uret\\w*)$/.test(core)) {
+          return 'draft';
+        }
+        if (/^(?:gecmis\\s+etkilesim\\w*|etkilesim\\w*|sohbet\\s+gecmis\\w*|gecmis\\w*|sohbet\\w*|konusma\\w*)\\s+(?:temiz\\w*|sil\\w*|sifirla\\w*)$/.test(core)) {
+          return 'clear_chat';
+        }
+        if (/^(?:(?:gorev\\s+)?(?:prompt\\w*|promt\\w*|pront\\w*|pronto|fronto|ponto|puntu)(?:\\s+alan\\w*)?|gorev\\w*\\s+alan\\w*|gorev\\w*)\\s+(?:temiz\\w*|sil\\w*|sifirla\\w*|bosalt\\w*)$/.test(core)) {
+          return 'clear_prompt';
+        }
+        if (/^(?:(?:gorev\\s+)?(?:prompt\\w*|promt\\w*|pront\\w*|pronto|fronto|ponto|puntu)|gorev\\w*)\\s+(?:calistir\\w*|gonder\\w*|baslat\\w*|yurut\\w*)$/.test(core)) {
+          return 'run_prompt';
+        }
+        if (/^(?:dinleme\\w*|mikrofon\\w*|kayd\\w*|ses\\s+dinleme\\w*)\\s+(?:durdur\\w*|kapat\\w*|bitir\\w*|kes\\w*|sonlandir\\w*)$/.test(core)) {
+          return 'stop_listening';
+        }
+
+        const words = core.split(' ');
+        if (words.length > 5 || core.length > 45) return null;
+
+        const compact = core.replace(/\\s+/g, '');
+        const templates = [
+          { cmd: 'draft', phrases: ['emir taslagi olustur', 'emir taslagini olustur', 'prompt taslagi olustur', 'prompt taslagini olustur', 'taslak olustur', 'taslagi olustur', 'emir taslagi hazirla', 'prompt taslagi hazirla', 'emir taslagi yap', 'prompt taslagi yap', 'emir taslagi cikar', 'prompt taslagi cikar'] },
+          { cmd: 'clear_chat', phrases: ['sohbeti temizle', 'sohbet temizle', 'sohbeti sil', 'sohbeti sifirla', 'gecmisi temizle', 'sohbet gecmisini temizle', 'etkilesimleri temizle', 'gecmis etkilesimleri temizle', 'konusmayi temizle'] },
+          { cmd: 'clear_prompt', phrases: ['promptu temizle', 'prompt temizle', 'promptu sil', 'promptu sifirla', 'promptu bosalt', 'gorev alanini temizle', 'gorevi temizle', 'prompt alanini temizle'] },
+          { cmd: 'run_prompt', phrases: ['promptu calistir', 'prompt calistir', 'promptu gonder', 'promptu baslat', 'gorevi calistir', 'gorevi baslat', 'gorevi gonder'] },
+          { cmd: 'stop_listening', phrases: ['dinlemeyi durdur', 'dinleme durdur', 'dinlemeyi kapat', 'dinlemeyi bitir', 'dinlemeyi kes', 'dinlemeyi sonlandir', 'mikrofonu kapat', 'mikrofonu durdur'] },
+        ];
+
+        let bestCmd = null;
+        let bestScore = 0;
+        for (const group of templates) {
+          for (const phrase of group.phrases) {
+            const pCompact = phrase.replace(/\\s+/g, '');
+            const score = Math.max(voiceSimilarity(core, phrase), voiceSimilarity(compact, pCompact));
+            if (score > bestScore) {
+              bestScore = score;
+              bestCmd = group.cmd;
+            }
+          }
+        }
+        return bestScore >= 0.72 ? bestCmd : null;
+      }
+
+      async function handleVoiceCommand(transcript) {
+        const norm = normalizeVoiceCmd(transcript);
+        const cmd = detectVoiceCommand(norm);
+        if (!cmd) return false;
+        if (cmd === 'draft') {
+          if (!chatHistory.length) {
+            chatVoiceHint.textContent = '⚠️ Sesli komut: Taslak oluşturmak için önce sohbet edin.';
+            return true;
+          }
+          chatVoiceHint.textContent = '🎤 Sesli komut: Prompt taslağı oluşturuluyor...';
+          const draft = await generateChatDraft();
+          if (draft) {
+            chatVoiceHint.textContent = '🎤 Sesli komut: Prompt taslağı oluşturuldu.';
+          }
+          return true;
+        }
+        if (cmd === 'clear_chat') {
+          clearChatInteractions();
+          chatVoiceHint.textContent = '🎤 Sesli komut: Geçmiş etkileşimler temizlendi.';
+          return true;
+        }
+        if (cmd === 'clear_prompt') {
+          if (taskEl) {
+            taskEl.value = '';
+            taskEl.dispatchEvent(new Event('input'));
+          }
+          chatVoiceHint.textContent = '🎤 Sesli komut: Görev / Prompt alanı temizlendi.';
+          return true;
+        }
+        if (cmd === 'run_prompt') {
+          const task = (taskEl && taskEl.value || '').trim();
+          if (!task) {
+            chatVoiceHint.textContent = '⚠️ Sesli komut: Çalıştırmak için Görev / Prompt alanı boş.';
+            return true;
+          }
+          if (submitBtn && submitBtn.disabled) {
+            chatVoiceHint.textContent = '⚠️ Sesli komut: Şu anda zaten çalışan bir görev var.';
+            return true;
+          }
+          const runForm = document.getElementById('runForm');
+          if (runForm) {
+            runForm.requestSubmit();
+            chatVoiceHint.textContent = '🎤 Sesli komut: Görev / Prompt çalıştırılıyor...';
+          }
+          return true;
+        }
+        if (cmd === 'stop_listening') {
+          sttQueue.length = 0;
+          stopContinuousListening();
+          chatVoiceHint.textContent = '🎤 Sesli komut: Dinleme durduruldu.';
+          return true;
+        }
+        return false;
+      }
+
+      async function processSttQueue() {
+        if (sttProcessing) return;
+        sttProcessing = true;
+        try {
+          while (sttQueue.length > 0) {
+            const item = sttQueue.shift();
+            const wavBlob = encodeWav16k(item.chunks, item.rate);
+            if (!wavBlob || wavBlob.size < 3244) continue;
+            chatVoiceHint.textContent = '⏳ Yazıya çevriliyor...' + (chatListening ? ' (mikrofon dinlemeye devam ediyor)' : '');
+            try {
+              const b64 = await blobToBase64(wavBlob);
+              const res = await fetch('/api/ollama/stt', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'X-JRC-Token': JRC_TOKEN },
+                body: JSON.stringify({ audio: b64, mime: 'audio/wav' }),
+              });
+              const data = await res.json();
+              if (!data || !data.ok) {
+                chatVoiceHint.textContent = 'Ses tanıma hatası: ' + ((data && data.error) || ('HTTP ' + res.status));
+                continue;
+              }
+              const transcript = String(data.text || '').trim();
+              if (!transcript) continue;
+              if (await handleVoiceCommand(transcript)) continue;
+              const prev = (chatInputEl.value || '').trim();
+              chatInputEl.value = prev ? (prev + ' ' + transcript) : transcript;
+              if (chatAutoSendToggle && chatAutoSendToggle.checked && !chatBusy) {
+                sendChatMessage();
+              } else {
+                chatInputEl.scrollTop = chatInputEl.scrollHeight;
+              }
+            } catch (err) {
+              chatVoiceHint.textContent = 'Ses tanıma hatası: ' + (err && err.message ? err.message : err);
+            }
+          }
+        } finally {
+          sttProcessing = false;
+          if (chatListening) {
+            if (isSpeaking) {
+              chatVoiceHint.textContent = '🗣️ Konuşuyorsunuz...';
+            } else if (!chatVoiceHint.textContent.startsWith('🎤') && !chatVoiceHint.textContent.startsWith('⚠️')) {
+              chatVoiceHint.textContent = '🎙️ Mikrofon sürekli açık — konuşun, konuştuklarınız ekrana yazılacak.';
+            }
+          } else if (chatVoiceHint.textContent.startsWith('⏳')) {
+            chatVoiceHint.textContent = 'Dinleme durduruldu.';
+          }
+        }
+      }
+
+      function flushCurrentSpeech() {
+        if (!isSpeaking) return;
+        const duration = Date.now() - speechStartMs;
+        const chunks = speechChunks;
+        const peak = speechPeak;
+        speechChunks = [];
+        speechPeak = 0;
+        isSpeaking = false;
+        if (duration >= VAD_MIN_SPEECH_MS && chunks.length > 0) {
+          enqueueSpeechSegment(chunks, chatSampleRate, peak);
+        }
+      }
+
+      function stopContinuousListening() {
+        if (!chatListening) return;
+        chatListening = false;
+        flushCurrentSpeech();
+        cleanupRecorder();
+        setListeningUi(false);
+        if (!sttProcessing && sttQueue.length === 0) {
+          chatVoiceHint.textContent = 'Dinleme durduruldu.';
+        }
+      }
+
+      async function startContinuousListening() {
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+          chatVoiceHint.textContent = 'Bu tarayıcıda mikrofon kaydı desteklenmiyor.';
+          return;
+        }
+        stopChatAudio();
+        try {
+          chatMediaStream = await navigator.mediaDevices.getUserMedia({
+            audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+          });
+          const AudioCtx = window.AudioContext || window.webkitAudioContext;
+          chatAudioCtx = new AudioCtx();
+          chatSampleRate = chatAudioCtx.sampleRate || 48000;
+          preRollChunks = [];
+          speechChunks = [];
+          speechPeak = 0;
+          isSpeaking = false;
+          chatSourceNode = chatAudioCtx.createMediaStreamSource(chatMediaStream);
+          chatProcessorNode = chatAudioCtx.createScriptProcessor(4096, 1, 1);
+          chatSilentGain = chatAudioCtx.createGain();
+          chatSilentGain.gain.value = 0;
+          chatProcessorNode.onaudioprocess = (ev) => {
+            if (!chatListening) return;
+            // Asistan sesli yanıt verirken kendi sesini kaydetme
+            if (chatTtsPlaying) {
+              if (isSpeaking) {
+                speechChunks = [];
+                speechPeak = 0;
+                isSpeaking = false;
+              }
+              preRollChunks = [];
+              return;
+            }
+            const input = ev.inputBuffer.getChannelData(0);
+            let sumSq = 0;
+            let maxAbs = 0;
+            for (let i = 0; i < input.length; i++) {
+              const v = input[i];
+              sumSq += v * v;
+              const a = Math.abs(v);
+              if (a > maxAbs) maxAbs = a;
+            }
+            const rms = Math.sqrt(sumSq / input.length);
+            const now = Date.now();
+            const copy = new Float32Array(input);
+
+            if (rms >= VAD_SPEECH_RMS) {
+              if (!isSpeaking) {
+                isSpeaking = true;
+                speechStartMs = now;
+                speechChunks = preRollChunks.slice();
+                preRollChunks = [];
+                speechPeak = maxAbs;
+                if (!sttProcessing) chatVoiceHint.textContent = '🗣️ Konuşuyorsunuz...';
+              }
+              lastVoiceMs = now;
+              if (maxAbs > speechPeak) speechPeak = maxAbs;
+              speechChunks.push(copy);
+              if (now - speechStartMs >= VAD_MAX_SEGMENT_MS) {
+                flushCurrentSpeech();
+              }
+            } else if (isSpeaking) {
+              speechChunks.push(copy);
+              if (now - lastVoiceMs >= VAD_SILENCE_MS) {
+                flushCurrentSpeech();
+              }
+            } else {
+              preRollChunks.push(copy);
+              if (preRollChunks.length > PRE_ROLL_MAX_CHUNKS) preRollChunks.shift();
+            }
+          };
+          chatSourceNode.connect(chatProcessorNode);
+          chatProcessorNode.connect(chatSilentGain);
+          chatSilentGain.connect(chatAudioCtx.destination);
+          chatListening = true;
+          setListeningUi(true);
+        } catch (err) {
+          cleanupRecorder();
+          chatListening = false;
+          setListeningUi(false);
+          chatVoiceHint.textContent = 'Mikrofon erişim hatası: ' + (err && err.message ? err.message : err);
+        }
+      }
+
+      chatMicBtn.addEventListener('click', async () => {
+        if (chatListening) {
+          stopContinuousListening();
+        } else {
+          await startContinuousListening();
+        }
+      });
+
+      // 03523331111 SIP telefon görüşmesini canlı olarak Sesli Sohbet'e yansıt
+      let sipLastSeq = 0;
+      let sipInitialized = false;
+      let sipCallActive = false;
+      let sipCurrentCallId = '';
+
+      function setSipListeningUi(on, lineLabel, callerLabel) {
+        if (on) {
+          chatMicBtn.textContent = '📞 ' + (lineLabel || '03523331111') + ' Dinleniyor';
+          chatMicBtn.style.background = 'rgba(239, 68, 68, 0.22)';
+          chatMicBtn.style.borderColor = 'rgba(239, 68, 68, 0.55)';
+          if (chatVoiceHint) {
+            chatVoiceHint.textContent = '📞 ' + (lineLabel || '03523331111') + ' hattından arama bağlandı' + (callerLabel ? ' (' + callerLabel + ')' : '') + ' — otomatik dinleme başlatıldı.';
+          }
+        } else if (!chatListening) {
+          setListeningUi(false);
+        }
+      }
+
+      function appendSipNotice(text) {
+        const note = document.createElement('div');
+        note.className = 'sub';
+        note.style.padding = '6px 8px';
+        note.style.fontSize = '12px';
+        note.style.opacity = '0.85';
+        note.textContent = text;
+        chatMessagesEl.appendChild(note);
+        chatMessagesEl.scrollTop = chatMessagesEl.scrollHeight;
+      }
+
+      function applySipEvent(ev) {
+        if (!ev || typeof ev !== 'object') return;
+        const line = ev.line || '03523331111';
+        const caller = ev.caller || '';
+        if (ev.type === 'start') {
+          if (chatListening) {
+            stopContinuousListening();
+          }
+          if (chatHistory.length > 0 && sipCurrentCallId !== (ev.call_id || '')) {
+            archiveCurrentChatSession();
+          }
+          sipCallActive = true;
+          sipCurrentCallId = ev.call_id || '';
+          chatHistory = [];
+          chatMessagesEl.innerHTML = '';
+          appendSipNotice('📞 ' + line + ' telefon görüşmesi başladı' + (caller ? ' (' + caller + ')' : '') + ' — otomatik dinleme aktif.');
+          setSipListeningUi(true, line, caller);
+        } else if (ev.type === 'message') {
+          const role = ev.role === 'user' ? 'user' : 'assistant';
+          const text = String(ev.text || '').trim();
+          if (text) {
+            chatHistory.push({ role, content: text });
+            appendChatBubble(role, text);
+          }
+        } else if (ev.type === 'status') {
+          const st = String(ev.status || '');
+          if (chatVoiceHint && sipCallActive) {
+            if (st === 'listening') {
+              chatVoiceHint.textContent = '📞 ' + line + ' dinleniyor...';
+            } else if (st === 'thinking') {
+              chatVoiceHint.textContent = '📞 ' + line + ' yanıt hazırlanıyor...';
+            } else if (st === 'speaking') {
+              chatVoiceHint.textContent = '📞 ' + line + ' yanıt seslendiriliyor...';
+            }
+          }
+        } else if (ev.type === 'end') {
+          sipCallActive = false;
+          setSipListeningUi(false, line, caller);
+          appendSipNotice('📞 ' + line + ' telefon görüşmesi sonlandı, dinleme durduruldu.');
+          if (chatVoiceHint && !chatListening) {
+            chatVoiceHint.textContent = '📞 ' + line + ' görüşmesi sonlandı, dinleme durduruldu.';
+          }
+          if (chatHistory.length > 0) {
+            archiveCurrentChatSession();
+          }
+        }
+      }
+
+      let sipPollTimer = null;
+
+      async function pollSipVoice() {
+        try {
+          const res = await fetch('/api/sip-voice/poll?since=' + encodeURIComponent(String(sipLastSeq)), {
+            headers: { 'X-JRC-Token': JRC_TOKEN }
+          });
+          if (!res.ok) return;
+          const data = await res.json();
+          if (!data || !data.ok) return;
+          sipCallActive = Boolean(data.active);
+          const events = Array.isArray(data.events) ? data.events : [];
+          if (!sipInitialized) {
+            sipInitialized = true;
+            if (data.active && data.call_id) {
+              for (const ev of events) {
+                if (ev.call_id === data.call_id) {
+                  applySipEvent(ev);
+                }
+              }
+            }
+            sipLastSeq = Number(data.last_seq || 0);
+            return;
+          }
+          for (const ev of events) {
+            applySipEvent(ev);
+            if (Number(ev.seq || 0) > sipLastSeq) {
+              sipLastSeq = Number(ev.seq || 0);
+            }
+          }
+          if (Number(data.last_seq || 0) > sipLastSeq) {
+            sipLastSeq = Number(data.last_seq || 0);
+          }
+        } catch (_) {
+        } finally {
+          if (sipPollTimer) clearTimeout(sipPollTimer);
+          sipPollTimer = setTimeout(pollSipVoice, sipCallActive ? 200 : 1000);
+        }
+      }
+
+      pollSipVoice();
+    }
 
     let currentFastMode = true;
     const fastToggleBtn = document.getElementById('fastToggle');
@@ -5720,6 +6932,442 @@ def _hermes_takvim_data() -> dict[str, Any]:
     }
 
 
+OLLAMA_BASE_URL = "http://127.0.0.1:11434"
+OLLAMA_DEFAULT_MODEL = "gemma3:4b"
+OLLAMA_TTS_VOICE = "tr-TR-EmelNeural"
+OLLAMA_CHAT_SYSTEM_PROMPT = (
+    "Sen JRC Web Konsolu için yerel bir Türkçe sesli sohbet asistanısın (adın Emel). "
+    "Görevin kullanıcının JRC'ye göndereceği iş emrini veya soruyu birlikte not almaktır. "
+    "ÖNEMLİ: Sen sistem üzerinde hiçbir işlem YAPMAZSIN ve veritabanına, ürünlere, stoklara, varyantlara, "
+    "fiyatlara veya dosyalara erişimin YOKTUR. "
+    "Kullanıcı bir ürün, sayı, varyant, stok, fiyat veya durum sorduğunda ASLA kendi kafandan cevap ya da sayı UYDURMA; "
+    "bunun yerine soruyu emir taslağına not aldığını söyle. "
+    "KESİN KURAL: Her yanıtın SADECE birkaç kelimelik olsun (en fazla 3-8 kelime, tek çok kısa cümle). "
+    "Asla uzun açıklama, giriş cümlesi, liste, kod bloğu veya birden fazla cümle yazma. "
+    "Doğrudan, sade ve çok kısa Türkçe yanıt ver (ör: 'Not aldım Mustafa bey.', 'Tamam Mustafa bey.')."
+)
+OLLAMA_DRAFT_SYSTEM_PROMPT = (
+    "Aşağıda kullanıcının YALNIZCA mevcut oturumda söylediği mesajlar verilmiştir. "
+    "SADECE bu mesajlardaki konuyu ve detayları kullanarak, kullanıcının JRC Web Konsoluna "
+    "göndereceği TEK, düzenli, net ve uygulanabilir bir Türkçe iş emri veya soru (prompt) haline getir. "
+    "KESİN KURAL 1: Verilen mesajlarda geçmeyen hiçbir ürün, konu, sayı veya bilgi uydurma. "
+    "KESİN KURAL 2: Kullanıcının sorduğu soruları ASLA cevaplama; soruyu JRC'nin araştırıp "
+    "cevaplayacağı net bir istek/soru olarak yaz. "
+    "Sadece emir metnini yaz; açıklama, selamlama, başlık veya markdown süslemesi ekleme."
+)
+
+
+_SIP_VOICE_LOCK = threading.Lock()
+_SIP_VOICE_STATE: dict[str, Any] = {
+    "active": False,
+    "call_id": "",
+    "caller": "",
+    "line": "03523331111",
+    "status": "idle",
+    "started_at": 0.0,
+    "updated_at": 0.0,
+    "seq": 0,
+    "events": [],
+}
+
+
+def _sip_voice_push_event(payload: dict[str, Any]) -> dict[str, Any]:
+    action = str(payload.get("action") or "").strip().lower()
+    if action not in ("start", "message", "status", "end"):
+        return {"ok": False, "error": "Geçersiz SIP olay türü."}
+    now = time.time()
+    with _SIP_VOICE_LOCK:
+        seq = int(_SIP_VOICE_STATE["seq"]) + 1
+        _SIP_VOICE_STATE["seq"] = seq
+        _SIP_VOICE_STATE["updated_at"] = now
+        call_id = str(payload.get("call_id") or _SIP_VOICE_STATE.get("call_id") or f"sip_{int(now)}")
+        line = str(payload.get("line") or _SIP_VOICE_STATE.get("line") or "03523331111").strip()
+        caller = str(payload.get("caller") or _SIP_VOICE_STATE.get("caller") or "").strip()
+
+        ev: dict[str, Any] = {
+            "seq": seq,
+            "type": action,
+            "call_id": call_id,
+            "line": line,
+            "caller": caller,
+            "ts": now,
+        }
+        if action == "start":
+            _SIP_VOICE_STATE["active"] = True
+            _SIP_VOICE_STATE["call_id"] = call_id
+            _SIP_VOICE_STATE["caller"] = caller
+            _SIP_VOICE_STATE["line"] = line
+            _SIP_VOICE_STATE["status"] = "listening"
+            _SIP_VOICE_STATE["started_at"] = now
+        elif action == "message":
+            role = "user" if str(payload.get("role") or "").strip().lower() == "user" else "assistant"
+            text = str(payload.get("text") or "").strip()
+            ev["role"] = role
+            ev["text"] = text
+        elif action == "status":
+            st = str(payload.get("status") or "listening").strip().lower()
+            _SIP_VOICE_STATE["status"] = st
+            ev["status"] = st
+        elif action == "end":
+            _SIP_VOICE_STATE["active"] = False
+            _SIP_VOICE_STATE["status"] = "ended"
+            ev["reason"] = str(payload.get("reason") or "").strip()
+
+        events = _SIP_VOICE_STATE["events"]
+        events.append(ev)
+        if len(events) > 200:
+            del events[:-200]
+        return {"ok": True, "seq": seq}
+
+
+def _sip_voice_poll(since_seq: int = 0) -> dict[str, Any]:
+    with _SIP_VOICE_LOCK:
+        events = [e for e in _SIP_VOICE_STATE["events"] if int(e.get("seq", 0)) > since_seq]
+        return {
+            "ok": True,
+            "active": bool(_SIP_VOICE_STATE["active"]),
+            "call_id": _SIP_VOICE_STATE["call_id"],
+            "caller": _SIP_VOICE_STATE["caller"],
+            "line": _SIP_VOICE_STATE["line"],
+            "status": _SIP_VOICE_STATE["status"],
+            "last_seq": int(_SIP_VOICE_STATE["seq"]),
+            "events": events,
+        }
+
+
+def _ollama_status() -> dict[str, Any]:
+    try:
+        req = urllib.request.Request(f"{OLLAMA_BASE_URL}/api/tags", method="GET")
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            payload = json.loads(resp.read().decode("utf-8", errors="replace") or "{}")
+        models = [m.get("name") for m in payload.get("models", []) if isinstance(m, dict) and m.get("name")]
+        return {"ok": True, "online": True, "default_model": OLLAMA_DEFAULT_MODEL, "models": models}
+    except Exception as exc:
+        return {"ok": True, "online": False, "default_model": OLLAMA_DEFAULT_MODEL, "models": [], "error": str(exc)}
+
+
+def _ollama_chat(messages: list[Any], mode: str = "chat", model: str | None = None) -> dict[str, Any]:
+    clean_msgs: list[dict[str, str]] = []
+    for item in (messages or [])[-20:]:
+        if not isinstance(item, dict):
+            continue
+        role = str(item.get("role") or "").strip()
+        content = str(item.get("content") or "").strip()
+        if role in ("user", "assistant") and content:
+            clean_msgs.append({"role": role, "content": content})
+    if not clean_msgs:
+        return {"ok": False, "error": "Boş sohbet geçmişi."}
+
+    chosen_model = (model or OLLAMA_DEFAULT_MODEL).strip() or OLLAMA_DEFAULT_MODEL
+    if mode == "draft":
+        user_only = [m["content"] for m in clean_msgs if m["role"] == "user"]
+        if user_only:
+            transcript = "\n".join(f"- {line}" for line in user_only)
+        else:
+            transcript = "\n".join(f"- {m['content']}" for m in clean_msgs)
+        payload_msgs = [
+            {"role": "system", "content": OLLAMA_DRAFT_SYSTEM_PROMPT},
+            {"role": "user", "content": transcript},
+        ]
+    else:
+        payload_msgs = [{"role": "system", "content": OLLAMA_CHAT_SYSTEM_PROMPT}, *clean_msgs]
+
+    req_payload: dict[str, Any] = {
+        "model": chosen_model,
+        "messages": payload_msgs,
+        "stream": False,
+        "keep_alive": "3m",
+    }
+    if mode != "draft":
+        req_payload["options"] = {"num_predict": 48}
+    else:
+        req_payload["options"] = {"temperature": 0.2}
+
+    body = json.dumps(req_payload).encode("utf-8")
+    req = urllib.request.Request(
+        f"{OLLAMA_BASE_URL}/api/chat",
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace") or "{}")
+    except urllib.error.URLError as exc:
+        return {"ok": False, "error": f"Yerel Ollama erişilemiyor: {exc.reason}"}
+    except Exception as exc:
+        return {"ok": False, "error": f"Ollama hatası: {exc}"}
+
+    reply = str((data.get("message") or {}).get("content") or "").strip()
+    return {"ok": True, "reply": reply, "model": chosen_model}
+
+
+def _ollama_tts(text: str, voice: str = OLLAMA_TTS_VOICE) -> bytes:
+    cleaned = re.sub(r"[*_`#>-]+", " ", text or "").strip()
+    cleaned = re.sub(r"\s+", " ", cleaned)[:1500]
+    if not cleaned:
+        return b""
+    import asyncio
+    import edge_tts
+
+    async def _synth() -> bytes:
+        comm = edge_tts.Communicate(cleaned, voice)
+        buf = bytearray()
+        async for ch in comm.stream():
+            if ch.get("type") == "audio":
+                buf.extend(ch["data"])
+        return bytes(buf)
+
+    return asyncio.run(_synth())
+
+
+_WHISPER_LOCK = threading.Lock()
+_WHISPER_MODEL: Any = None
+
+
+def _load_groq_api_key() -> str:
+    env_key = (os.environ.get("GROQ_API_KEY") or "").strip().strip("\"'")
+    if env_key:
+        return env_key
+    for env_path in (
+        "/home/efe/Desktop/jev/.env",
+        "/home/efe/Desktop/jev/projeler/odoo/.env",
+    ):
+        try:
+            with open(env_path, "r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    s = line.strip()
+                    if not s or s.startswith("#") or "=" not in s:
+                        continue
+                    k, v = s.split("=", 1)
+                    if k.strip() == "GROQ_API_KEY":
+                        val = v.strip().strip("\"'")
+                        if val:
+                            return val
+        except OSError:
+            continue
+    return ""
+
+
+_STT_WHISPER_PROMPT = (
+    "Eretna Store, EretnaBot, Gezegen Grup, Gezegen Radyo, Kaniş Karum, "
+    "Kayseri Mimar, Setenay's Collection, KEA Bilgisayar, GimApp, Trendyol, "
+    "Odoo, JRC, Teleperi, Peribot, BizimHesap, Tarsus, MSH, ESYA, ESAG, Nevel. "
+    "Sorgula bakalım, emir taslağı oluştur, bana gönder, dinlemeyi durdur."
+)
+
+_STT_DOMAIN_CORRECTIONS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(
+            r"(?i)\b(?:eretmen|eretna|eredna|eretne|eritna|ertena|eretma|eratna|erethna)\s+st[oö]r(?:e|u|a)?\b|\beretnastore\b|\beretmenstor(?:e)?\b"
+        ),
+        "Eretna Store",
+    ),
+    (
+        re.compile(
+            r"(?i)\b(?:torgu[nl]a|sorguna|torgula|dorgula|sorgula)\s+bakkal(?:[ıi]m)?\b|\b(?:torgu[nl]a|sorguna|torgula|dorgula)\s+bakal[ıi]m\b"
+        ),
+        "Sorgula bakalım",
+    ),
+    (re.compile(r"(?i)\besa[kgğ]\b"), "Esag"),
+    (re.compile(r"(?i)\bka[çc]\s+tarhanesi\b|\bka[çc]\s+tanehanesi\b"), "kaç tanesi"),
+    (re.compile(r"(?i)\b(?:eretna|eretmen|eredna)\s*bot\b"), "EretnaBot"),
+    (re.compile(r"(?i)\bgezegen\s*grup\b"), "Gezegen Grup"),
+    (re.compile(r"(?i)\bgezegen\s*radyo\b"), "Gezegen Radyo"),
+    (re.compile(r"(?i)\bkani[sş]\s*karu[mn]\b"), "Kaniş Karum"),
+    (re.compile(r"(?i)\bkayseri\s*mimar\b"), "Kayseri Mimar"),
+    (re.compile(r"(?i)\bsetenay(?:'?s)?\s+(?:collection|koleksiyon)\b"), "Setenay's Collection"),
+    (re.compile(r"(?i)\bkea\s*bilgisayar\b"), "KEA Bilgisayar"),
+    (re.compile(r"(?i)\b(?:gim|cim)\s*app\b|\bgimapp\b"), "GimApp"),
+    (re.compile(r"(?i)\btele\s*peri(?:\s*bot)?\b|\bteleperibot\b"), "Teleperi"),
+    (re.compile(r"(?i)\bperi\s*bot\b"), "Peribot"),
+    (re.compile(r"(?i)\bbizim\s*hesap\b"), "BizimHesap"),
+    (re.compile(r"(?i)\b(?:trend\s*yol|tirendyol|trentyol|trendyol)\b"), "Trendyol"),
+    (re.compile(r"(?i)\b(?:odoo|oduu)\b"), "Odoo"),
+    (re.compile(r"(?i)\b(?:j\s*r\s*c|je\s+re\s+ce|ce\s+re\s+ce)\b"), "JRC"),
+)
+
+
+def _groq_whisper_stt(wav_bytes: bytes) -> str:
+    api_key = _load_groq_api_key()
+    if not api_key or not wav_bytes:
+        return ""
+    boundary = "----JRCWhisperBoundary7MA4YWxkTrZu0gW"
+    last_exc: Optional[Exception] = None
+    for model_name in ("whisper-large-v3-turbo", "whisper-large-v3"):
+        body = (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="file"; filename="speech.wav"\r\n'
+            f"Content-Type: audio/wav\r\n\r\n"
+        ).encode("utf-8") + wav_bytes + (
+            f"\r\n--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="model"\r\n\r\n'
+            f"{model_name}\r\n"
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="language"\r\n\r\n'
+            f"tr\r\n"
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="prompt"\r\n\r\n'
+            f"{_STT_WHISPER_PROMPT}\r\n"
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="temperature"\r\n\r\n'
+            f"0\r\n"
+            f"--{boundary}--\r\n"
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            "https://api.groq.com/openai/v1/audio/transcriptions",
+            data=body,
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+                "User-Agent": "JRCWeb/1.0",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=25) as resp:
+                payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+            return str(payload.get("text") or "").strip()
+        except Exception as exc:
+            last_exc = exc
+            continue
+    if last_exc:
+        raise last_exc
+    return ""
+
+
+def _get_whisper_model() -> Any:
+    global _WHISPER_MODEL
+    if _WHISPER_MODEL is not None:
+        return _WHISPER_MODEL
+    with _WHISPER_LOCK:
+        if _WHISPER_MODEL is None:
+            from faster_whisper import WhisperModel
+            try:
+                _WHISPER_MODEL = WhisperModel(
+                    "medium",
+                    device="cpu",
+                    compute_type="int8",
+                    local_files_only=True,
+                )
+            except Exception:
+                _WHISPER_MODEL = WhisperModel(
+                    "small",
+                    device="cpu",
+                    compute_type="int8",
+                    local_files_only=True,
+                )
+    return _WHISPER_MODEL
+
+
+def _clean_stt_text(text: str) -> str:
+    if not text:
+        return ""
+    cleaned = re.sub(r"(?i)\baltyaz[ıiİI]\s*[:\-]?\s*m\.?\s*k\.?", "", text)
+    for pattern, replacement in _STT_DOMAIN_CORRECTIONS:
+        cleaned = pattern.sub(replacement, cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if not re.search(r"[0-9A-Za-zÇĞİÖŞÜçğıöşü]", cleaned):
+        return ""
+    return cleaned
+
+
+def _ollama_stt(audio_bytes: bytes, mime: str = "audio/webm") -> str:
+    if not audio_bytes:
+        return ""
+    import tempfile
+
+    m = (mime or "").lower()
+    if "wav" in m and len(audio_bytes) > 44 and audio_bytes[:4] == b"RIFF" and audio_bytes[8:12] == b"WAVE":
+        wav_bytes = audio_bytes
+    else:
+        ext = ".webm"
+        if "ogg" in m:
+            ext = ".ogg"
+        elif "mp4" in m or "m4a" in m:
+            ext = ".m4a"
+        elif "wav" in m:
+            ext = ".wav"
+        elif "mpeg" in m or "mp3" in m:
+            ext = ".mp3"
+
+        tmp_path = ""
+        wav_path = ""
+        try:
+            with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as tf:
+                tf.write(audio_bytes)
+                tmp_path = tf.name
+            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as wf:
+                wav_path = wf.name
+            subprocess.check_call(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-nostdin",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-i",
+                    tmp_path,
+                    "-ac",
+                    "1",
+                    "-ar",
+                    "16000",
+                    "-c:a",
+                    "pcm_s16le",
+                    wav_path,
+                ],
+                timeout=30,
+            )
+            with open(wav_path, "rb") as rf:
+                wav_bytes = rf.read()
+        finally:
+            for p in (tmp_path, wav_path):
+                if p:
+                    try:
+                        os.unlink(p)
+                    except OSError:
+                        pass
+
+    if not wav_bytes or len(wav_bytes) < 3200:
+        return ""
+
+    # Birincil: Groq Whisper Large v3 (yüksek Türkçe doğruluğu, düşük gecikme, sıfır yerel RAM)
+    if _load_groq_api_key():
+        try:
+            groq_raw = _groq_whisper_stt(wav_bytes)
+            groq_text = _clean_stt_text(groq_raw)
+            if groq_raw and not groq_text:
+                print(f"[jrc-stt] groq filtered ({len(wav_bytes)}B): {groq_raw[:80]}", file=sys.stderr, flush=True)
+                return ""
+            if groq_text:
+                print(f"[jrc-stt] groq ok ({len(wav_bytes)}B): {groq_text[:80]}", file=sys.stderr, flush=True)
+                return groq_text
+            return ""
+        except Exception as exc:
+            print(f"[jrc-stt] groq fallback ({exc})", file=sys.stderr, flush=True)
+
+    # Yedek: Yerel faster-whisper (medium int8)
+    import numpy as np
+
+    pcm_bytes = wav_bytes[44:] if len(wav_bytes) > 44 else b""
+    if len(pcm_bytes) < 3200:
+        return ""
+    audio = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+    model = _get_whisper_model()
+    with _WHISPER_LOCK:
+        segments, _info = model.transcribe(
+            audio,
+            language="tr",
+            initial_prompt=_STT_WHISPER_PROMPT,
+            beam_size=5,
+            vad_filter=True,
+            condition_on_previous_text=False,
+        )
+        text = " ".join((seg.text or "").strip() for seg in segments).strip()
+    return _clean_stt_text(text)
+
+
 class JRCWebHandler(BaseHTTPRequestHandler):
     server_version = "JRCWeb/1.0"
 
@@ -5800,20 +7448,45 @@ class JRCWebHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    def _is_loopback(self) -> bool:
+        ip = (self.client_address[0] or "").strip()
+        return ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+
+    def _has_valid_lan_auth(self) -> bool:
+        if "Cookie" not in self.headers:
+            return False
+        c = SimpleCookie()
+        try:
+            c.load(self.headers["Cookie"])
+            if LAN_SESSION_COOKIE in c:
+                return _verify_lan_session_token(c[LAN_SESSION_COOKIE].value)
+        except Exception:
+            pass
+        return False
+
     def _check_auth(self, body_token: str | None = None) -> bool:
         expected = ensure_token()
-        # DNS rebinding koruması: Host başlığı yalnızca 127.0.0.1 veya localhost olabilir
-        host_hdr = (self.headers.get("Host") or "").split(":")[0].strip().lower()
-        if host_hdr and host_hdr not in ("127.0.0.1", "localhost"):
-            return False
+        is_local = self._is_loopback()
+        raw_host = (self.headers.get("Host") or "").strip().lower()
+        host_hdr = raw_host.split(":")[0].strip()
 
-        # Tarayıcıdan gelen cross-origin (CSRF) isteklerini engelle
-        origin = (self.headers.get("Origin") or "").strip().lower()
-        if origin and not (
-            origin.startswith("http://127.0.0.1:") or origin.startswith("http://localhost:")
-            or origin in ("http://127.0.0.1", "http://localhost")
-        ):
-            return False
+        if is_local:
+            # Yerel erişim: Host başlığı yalnızca 127.0.0.1 veya localhost olabilir
+            if host_hdr and host_hdr not in ("127.0.0.1", "localhost"):
+                return False
+            origin = (self.headers.get("Origin") or "").strip().lower()
+            if origin and not (
+                origin.startswith("http://127.0.0.1:") or origin.startswith("http://localhost:")
+                or origin in ("http://127.0.0.1", "http://localhost")
+            ):
+                return False
+        else:
+            # Ağ (LAN) erişimi: geçerli parola oturumu (jrc_lan_auth) zorunlu
+            if not self._has_valid_lan_auth():
+                return False
+            origin = (self.headers.get("Origin") or "").strip().lower()
+            if origin and raw_host and origin not in (f"http://{raw_host}", f"https://{raw_host}"):
+                return False
 
         hdr_tok = (self.headers.get("X-JRC-Token") or "").strip()
         cookie_tok = ""
@@ -5840,14 +7513,23 @@ class JRCWebHandler(BaseHTTPRequestHandler):
         path = parsed.path
 
         if path == "/" or path == "/index.html":
+            if not self._is_loopback() and not self._has_valid_lan_auth():
+                raw_login = LOGIN_HTML_TEMPLATE.encode("utf-8")
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw_login)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(raw_login)
+                return
             tok = ensure_token()
-            html = HTML_TEMPLATE.replace("__JRC_TOKEN_JSON__", json.dumps(tok))
+            html = HTML_TEMPLATE.replace("__JRC_TOKEN_JSON__", json.dumps(tok)).replace("__JRC_UI_VER__", str(UI_VER))
             raw = html.encode("utf-8")
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
             self.send_header("Cache-Control", "no-store")
-            self.send_header("Set-Cookie", f"jrc_token={tok}; HttpOnly; SameSite=Strict; Path=/")
+            self.send_header("Set-Cookie", f"jrc_token={tok}; HttpOnly; SameSite=Lax; Path=/")
             self.end_headers()
             self.wfile.write(raw)
             return
@@ -6014,13 +7696,26 @@ class JRCWebHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, jrc_cron.build_cron_schedule())
             return
 
+        if path == "/api/ollama/status":
+            self._send_json(HTTPStatus.OK, _ollama_status())
+            return
+
+        if path == "/api/sip-voice/poll":
+            qs = urllib.parse.parse_qs(parsed.query)
+            try:
+                since = int(qs.get("since", ["0"])[0] or "0")
+            except ValueError:
+                since = 0
+            self._send_json(HTTPStatus.OK, _sip_voice_poll(since))
+            return
+
         if path == "/api/jobs":
             jobs = list_jobs(100)
             pos = _queue_positions()
             for j in jobs:
                 if j.get("id") in pos:
                     j["queue_pos"] = pos[j["id"]]
-            self._send_json(HTTPStatus.OK, {"ok": True, "ui_ver": 22, "jobs": jobs, "queue_len": len(pos)})
+            self._send_json(HTTPStatus.OK, {"ok": True, "ui_ver": UI_VER, "jobs": jobs, "queue_len": len(pos)})
             return
 
         if path == "/api/tokens":
@@ -6091,7 +7786,7 @@ class JRCWebHandler(BaseHTTPRequestHandler):
                 HTTPStatus.OK,
                 {
                     "ok": True,
-                    "ui_ver": 22,
+                    "ui_ver": UI_VER,
                     **meta,
                     "queue_pos": _queue_positions().get(job_id),
                     "output": full_output,
@@ -6107,7 +7802,7 @@ class JRCWebHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
-        if parsed.path not in ("/api/run", "/api/cancel", "/api/stop", "/api/fast", "/api/upload"):
+        if parsed.path not in ("/api/lan-login", "/api/run", "/api/cancel", "/api/stop", "/api/fast", "/api/upload", "/api/ollama/chat", "/api/ollama/tts", "/api/ollama/stt", "/api/sip-voice/event"):
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Uç nokta bulunamadı."})
             return
 
@@ -6115,7 +7810,7 @@ class JRCWebHandler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length") or "0")
         except ValueError:
             length = 0
-        body_limit = MAX_POST_BODY_BYTES if parsed.path == "/api/upload" else 512_000
+        body_limit = MAX_POST_BODY_BYTES if parsed.path in ("/api/upload", "/api/ollama/stt") else 512_000
         if length > body_limit:
             self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"ok": False, "error": "İstek gövdesi çok büyük."})
             return
@@ -6127,6 +7822,30 @@ class JRCWebHandler(BaseHTTPRequestHandler):
             return
         if not isinstance(data, dict):
             self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "JSON gövdesi nesne (object) olmalıdır."})
+            return
+
+        if parsed.path == "/api/lan-login":
+            pw = str(data.get("password") or "")
+            if not _verify_gezegengrup_password(pw):
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "Parola hatalı."})
+                return
+            lan_tok = _make_lan_session_token()
+            if not lan_tok:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": "Yönetim parola dosyası okunamadı."})
+                return
+            tok = ensure_token()
+            raw = json.dumps({"ok": True}, ensure_ascii=False).encode("utf-8")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header(
+                "Set-Cookie",
+                f"{LAN_SESSION_COOKIE}={lan_tok}; HttpOnly; SameSite=Lax; Path=/; Max-Age={LAN_SESSION_TTL}",
+            )
+            self.send_header("Set-Cookie", f"jrc_token={tok}; HttpOnly; SameSite=Lax; Path=/")
+            self.end_headers()
+            self.wfile.write(raw)
             return
 
         if not self._check_auth(body_token=data.get("token")):
@@ -6146,6 +7865,48 @@ class JRCWebHandler(BaseHTTPRequestHandler):
         if parsed.path == "/api/fast":
             new_state = jrc_gate.set_fast_mode(bool(data.get("on")))
             self._send_json(HTTPStatus.OK, {"ok": True, "fast_mode": new_state})
+            return
+
+        if parsed.path == "/api/ollama/chat":
+            res = _ollama_chat(
+                messages=data.get("messages") if isinstance(data.get("messages"), list) else [],
+                mode=str(data.get("mode") or "chat").strip(),
+                model=str(data.get("model") or "").strip() or None,
+            )
+            self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_GATEWAY, res)
+            return
+
+        if parsed.path == "/api/ollama/tts":
+            try:
+                audio_bytes = _ollama_tts(str(data.get("text") or ""))
+            except Exception as exc:
+                self._send_json(HTTPStatus.BAD_GATEWAY, {"ok": False, "error": f"TTS hatası: {exc}"})
+                return
+            if not audio_bytes:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Seslendirilecek metin boş."})
+                return
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "audio/mpeg")
+            self.send_header("Content-Length", str(len(audio_bytes)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(audio_bytes)
+            return
+
+        if parsed.path == "/api/ollama/stt":
+            try:
+                audio_b64 = str(data.get("audio") or "")
+                audio_blob = base64.b64decode(audio_b64, validate=False)
+                text = _ollama_stt(audio_blob, mime=str(data.get("mime") or "audio/webm"))
+            except Exception as exc:
+                self._send_json(HTTPStatus.BAD_GATEWAY, {"ok": False, "error": f"STT hatası: {exc}"})
+                return
+            self._send_json(HTTPStatus.OK, {"ok": True, "text": text})
+            return
+
+        if parsed.path == "/api/sip-voice/event":
+            res = _sip_voice_push_event(data)
+            self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
             return
 
         if parsed.path == "/api/cancel":
@@ -6249,10 +8010,10 @@ def main(argv: list[str] | None = None) -> int:
             print(f"\033[31m✗ Sunucu başlatılamadı ({HOST}:{args.port}): {exc}\033[0m", file=sys.stderr)
         return 1
 
-    url = f"http://{HOST}:{args.port}/"
+    url = f"http://127.0.0.1:{args.port}/"
     print(
         f"\033[1m⚡ JRC Web Konsolu aktif\033[0m\n"
-        f"  ├─ Adres   : \033[36m{url}\033[0m (yalnızca yerel 127.0.0.1)\n"
+        f"  ├─ Adres   : \033[36m{url}\033[0m (dinleme: {HOST}:{args.port}, LAN parola korumalı)\n"
         f"  ├─ Token   : \033[2m{TOKEN_FILE} (0600)\033[0m\n"
         f"  └─ Geçmiş  : \033[2m{WEB_JOBS_DIR}\033[0m\n"
         f"\033[2mDurdurmak için Ctrl+C basın.\033[0m",
